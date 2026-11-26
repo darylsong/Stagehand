@@ -90,6 +90,32 @@ async function refNames(cwd: string): Promise<string[]> {
   return ['HEAD', ...out.split('\n').filter((r) => r && !(r.startsWith('refs/remotes/') && r.endsWith('/HEAD')))];
 }
 
+/** Basic-regex escape: `.[*^$\` are the characters that aren't literal in a BRE. */
+const bre = (s: string) => s.replace(/[\\.[*^$]/g, '\\$&');
+
+/**
+ * git's commit-limiting patterns: text (ignoring case, literally) and one exact-name `--author` per author (ORed; the committer
+ * is ignored). Both are escaped basic regexes rather than `-F`, which would also make the `^…<` anchors literal.
+ */
+function patterns({ text, authors }: LogFilter): string[] {
+  const args = (authors ?? []).map((a) => `--author=^${bre(a)} <`);
+  // ponytail: -i is global in git, so with text set an author also matches a name differing only in case.
+  if (text) args.push(`--grep=${bre(text)}`, '-i');
+  return args.length ? ['--basic-regexp', ...args] : [];
+}
+
+/** `{ me, authors }`: `git config user.name` (if set) and every distinct author name (`%aN`) on any ref, sorted. Throws GitError. */
+export async function listAuthors(cwd: string): Promise<{ me?: string; authors: string[] }> {
+  try {
+    // ponytail: walks the whole history on every first page, like listRefs; cache per HEAD/refs if it gets slow.
+    const names = new Set((await git(cwd, ['log', '-z', '--format=%aN', ...REVS, '--'])).split('\0').filter(Boolean));
+    const me = (await git(cwd, ['config', 'user.name']).catch(() => '')).trim() || undefined;
+    return { me, authors: [...names].sort((a, b) => a.localeCompare(b, 'en')) };
+  } catch (err) {
+    throw await classify(cwd, err);
+  }
+}
+
 /** The log's revisions: the filter's branches that still exist (also the trust boundary: nothing else reaches git), else every ref. */
 async function revisions(cwd: string, branches?: string[]): Promise<string[]> {
   if (!branches?.length) return REVS;
@@ -102,17 +128,17 @@ async function revisions(cwd: string, branches?: string[]): Promise<string[]> {
  * A page of `git log HEAD --branches --remotes --tags --topo-order` (every ref; a branch's commits stay together, children before parents).
  * `filter.branches` (full ref names from listRefs) replaces those refs; names that no longer exist are ignored.
  * `filter.text` keeps commits whose full message contains it (ignoring case, literally); if it is also a hash prefix of a listed
- * commit, that commit comes first, once. `skip` counts rows of that combined list. Throws GitError.
+ * commit, that commit comes first, once. `filter.authors` keeps commits whose author name is exactly one of them. `skip` counts rows of that combined list. Throws GitError.
  */
 export async function listCommits(cwd: string, { skip = 0, limit = 1000, filter = {} as LogFilter } = {}): Promise<Commit[]> {
   try {
     const revs = await revisions(cwd, filter.branches);
-    const grep = filter.text ? [`--grep=${filter.text}`, '-i', '-F'] : [];
+    const grep = patterns(filter);
     const log = async (format: string, s: number, n: number) => n <= 0 ? '' : git(cwd, [
       'log', '-z', `--format=${format}`, `--skip=${s}`, `--max-count=${n}`, '--decorate=full', '--topo-order', ...grep, ...revs, '--',
     ]);
     const page = async (s: number, n: number) => parseLog(await log(LOG_FIELDS.join('%x00'), s, n));
-    const hit = filter.text ? await hashMatch(cwd, filter.text, revs) : undefined;
+    const hit = filter.text ? await hashMatch(cwd, filter.text, revs, patterns({ authors: filter.authors })) : undefined;
     if (!hit) return await page(skip, limit);
     // The list is [hit, ...matches without hit]; map the page back onto the message matches.
     const drop = (cs: Commit[]) => cs.filter((c) => c.hash !== hit.hash);
@@ -125,12 +151,13 @@ export async function listCommits(cwd: string, { skip = 0, limit = 1000, filter 
 }
 
 /** The listed commit that `text` (4–40 hex chars) is a unique hash prefix of, if any. */
-async function hashMatch(cwd: string, text: string, revs: string[]): Promise<Commit | undefined> {
+async function hashMatch(cwd: string, text: string, revs: string[], authors: string[]): Promise<Commit | undefined> {
   if (!/^[0-9a-f]{4,40}$/i.test(text)) return undefined;
   const hash = await git(cwd, ['rev-parse', '--verify', '-q', `${text}^{commit}`]).then((o) => o.trim(), () => '');
   if (!hash.startsWith(text.toLowerCase())) return undefined; // ambiguous, unknown, or a ref name that happens to be hex
   // Listed: reachable from the log's refs (nothing left once they're excluded).
   if (await git(cwd, ['rev-list', '-1', hash, '--not', ...revs, '--'])) return undefined;
+  if (authors.length && !(await git(cwd, ['rev-list', '--no-walk', ...authors, hash, '--']))) return undefined; // by a chosen author
   return parseLog(await git(cwd, ['log', '-z', '-1', `--format=${LOG_FIELDS.join('%x00')}`, '--decorate=full', hash, '--']))[0];
 }
 

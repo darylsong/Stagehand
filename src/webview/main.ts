@@ -11,6 +11,7 @@ export type Message =
   | { type: 'branches'; hash: string; branches: string[] }
   | { type: 'changedFiles'; hash: string | string[]; files: ChangedFile[]; gap?: number; error?: string }
   | { type: 'refs'; refs: string[] } // full ref names: HEAD, local, then remote branches
+  | { type: 'authors'; me?: string; authors: string[] } // git config user.name, and every author name, sorted
   | { type: 'error'; kind: ErrorKind; message: string };
 
 /** Splitter positions in px and the filter, kept in the webview state (VS Code restores it when the view reloads). */
@@ -134,6 +135,7 @@ let renamed: { from: string; to: string } | undefined; // an edited commit's new
 let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
 let seq = 0; // the latest loadCommits request; replies to older ones are dropped
 let refs: string[] = []; // the Branch dropdown's choices, from the last refs reply
+let authors: { me?: string; authors: string[] } = { authors: [] }; // the User dropdown's choices, from the last authors reply
 
 const isHead = (c: Commit) => c.refs.some((r) => r === 'HEAD' || r.startsWith('HEAD -> '));
 
@@ -259,10 +261,12 @@ function setText(value: string): void {
   applyFilter();
 }
 
+const noGraph = () => !!(layout.filter?.text || layout.filter?.authors?.length);
+
 /** Saves the filter and reloads from the first page; the reply keeps the selected commits still listed. */
 function applyFilter(): void {
   save();
-  document.querySelector('.main')?.classList.toggle('no-graph', !!layout.filter?.text); // a text-filtered list's commits aren't connected; a branch filter keeps the graph
+  document.querySelector('.main')?.classList.toggle('no-graph', noGraph()); // a text- or user-filtered list's commits aren't connected; a branch filter keeps the graph
   updateDropdowns();
   load(0, PAGE);
 }
@@ -294,7 +298,7 @@ function searchBox(): HTMLInputElement {
 const shortRef = (ref: string) => ref.replace(/^refs\/(heads|remotes)\//, '');
 
 /** Sets one filter field (an empty list clears it), saves and reloads. */
-function setFilter(key: 'branches', values: string[]): void {
+function setFilter(key: 'branches' | 'authors', values: string[]): void {
   layout.filter = { ...layout.filter, [key]: values.length ? values : undefined };
   applyFilter();
 }
@@ -322,7 +326,7 @@ function dropdown(cls: string, label: () => string, items: () => { value: string
         const now = new Set(ticked());
         if (box.checked) now.add(box.value);
         else now.delete(box.value);
-        set(items().map((x) => x.value).filter((v) => now.has(v)));
+        set([...new Set(items().map((x) => x.value).filter((v) => now.has(v)))]); // Set: User lists my name twice (me, and among the authors)
       });
       const row = Object.assign(document.createElement('label'), { className: 'popover-item', title: i.value });
       row.append(box, i.text);
@@ -361,6 +365,15 @@ function branchDropdown(): HTMLElement {
     const b = ticked();
     return b.length === 0 ? 'Branch' : b.length === 1 ? `Branch: ${shortRef(b[0]!)}` : `Branch: ${b.length} selected`;
   }, () => refs.map((r) => ({ value: r, text: shortRef(r) })), ticked, (values) => setFilter('branches', values));
+}
+
+function userDropdown(): HTMLElement {
+  const ticked = () => layout.filter?.authors ?? [];
+  return dropdown('user-filter', () => {
+    const a = ticked();
+    return a.length === 0 ? 'User' : a.length === 1 ? `User: ${a[0] === authors.me ? 'me' : a[0]}` : `User: ${a.length} selected`;
+  }, () => [...(authors.me ? [{ value: authors.me, text: 'me' }] : []), ...authors.authors.map((a) => ({ value: a, text: a }))],
+  ticked, (values) => setFilter('authors', values));
 }
 
 /** Clears every filter and reloads. */
@@ -675,6 +688,15 @@ export function render(root: HTMLElement, msg: Message): void {
     else updateDropdowns();
     return;
   }
+  if (msg.type === 'authors') {
+    authors = msg;
+    // A saved author no longer in the history is dropped silently (me stays: it's listed even before my first commit).
+    const saved = layout.filter?.authors;
+    const kept = saved?.filter((a) => a === msg.me || msg.authors.includes(a));
+    if (saved && kept!.length < saved.length) setFilter('authors', kept!);
+    else updateDropdowns();
+    return;
+  }
   if (msg.seq !== undefined && msg.seq < seq) return; // a reply to a request since replaced (e.g. an older search)
   loading = false;
   done = msg.commits.length < (msg.limit ?? PAGE);
@@ -858,9 +880,9 @@ function build(root: HTMLElement): HTMLElement {
   button.textContent = '↻ Refresh';
   button.title = 'Reload the history';
   button.addEventListener('click', refresh);
-  toolbar.append(searchBox(), branchDropdown(), button);
+  toolbar.append(searchBox(), branchDropdown(), userDropdown(), button);
   const main = document.createElement('div');
-  main.className = layout.filter?.text ? 'main no-graph' : 'main';
+  main.className = noGraph() ? 'main no-graph' : 'main';
   const notice = document.createElement('div');
   notice.className = 'notice';
   main.append(toolbar, notice, listHeader(main, list), list);

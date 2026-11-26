@@ -63,6 +63,10 @@
         "title": "Stagehand: List Branches"
       },
       {
+        "command": "stagehand.history.authors",
+        "title": "Stagehand: List Authors"
+      },
+      {
         "command": "stagehand.history.commitDetails",
         "title": "Stagehand: Commit Details"
       },

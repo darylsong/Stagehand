@@ -122,8 +122,10 @@ suite('webview message handling', () => {
   test('loadCommits replies with the workspace repo commits', async () => {
     const replies: unknown[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r));
-    assert.strictEqual(replies.length, 2);
+    assert.strictEqual(replies.length, 3);
     assert.deepStrictEqual(replies[1], { type: 'refs', refs: ['HEAD', 'refs/heads/integration-branch'] }); // a first page also sends the refs
+    assert.deepStrictEqual((replies[2] as { type: string; authors: string[] }).authors, ['t']); // and the authors
+    assert.strictEqual((replies[2] as { type: string }).type, 'authors');
     const reply = replies[0] as { type: string; skip: number; limit: number; commits: Commit[] };
     assert.strictEqual(reply.type, 'commits');
     assert.strictEqual(reply.skip, 0);
@@ -187,7 +189,7 @@ suite('webview message handling', () => {
   test('in the integration repo, loadCommits through the real command reports no error', async () => {
     const replies: { type: string }[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r as { type: string }));
-    assert.deepStrictEqual(replies.map((r) => r.type), ['commits', 'refs']);
+    assert.deepStrictEqual(replies.map((r) => r.type), ['commits', 'refs', 'authors']);
   });
 
   test('stagehand.history.refs lists the branches; loadCommits with a branch filter returns exactly git rev-list <branch>', async () => {
@@ -210,6 +212,27 @@ suite('webview message handling', () => {
     } finally {
       git('update-ref', '-d', 'refs/heads/integration-side');
       git('update-ref', '-d', 'refs/remotes/origin/integration-side');
+    }
+  });
+
+  test('stagehand.history.authors lists the authors; loadCommits with an author filter returns only that author\'s commits', async () => {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=J. (Jay) Doe', '-c', 'user.email=j@t', ...args], { cwd: repoDir() }).toString().trim();
+    const jay = git('commit-tree', git('rev-parse', 'HEAD^{tree}'), '-p', 'HEAD', '-m', 'by jay');
+    git('update-ref', 'refs/heads/integration-jay', jay);
+    try {
+      const { authors } = await vscode.commands.executeCommand<{ me?: string; authors: string[] }>('stagehand.history.authors');
+      assert.deepStrictEqual(authors, ['J. (Jay) Doe', 't']);
+      for (const author of authors) {
+        const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { authors: [author] } });
+        assert.ok(got.length > 0, author);
+        assert.ok(got.every((c) => c.authorName === author), author);
+      }
+      // Through the webview's message: the filter reaches the command.
+      const replies: { type: string; commits?: Commit[] }[] = [];
+      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, filter: { authors: ['J. (Jay) Doe'] } }, (r) => replies.push(r as { type: string }));
+      assert.deepStrictEqual(replies[0]!.commits!.map((c) => c.hash), [jay]);
+    } finally {
+      git('update-ref', '-d', 'refs/heads/integration-jay');
     }
   });
 

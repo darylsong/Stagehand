@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, type ChangedFile, type ErrorKind, type LogFilter,
+  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, type ChangedFile, type ErrorKind, type LogFilter,
 } from '../core/git';
 
 /** The first workspace folder's path; throws the 'no-folder' GitError when there is none. */
@@ -160,7 +160,10 @@ export async function handleMessage(
       // seq: echoed so the webview can drop replies to requests it has since replaced.
       post({ type: 'commits', skip, limit, seq: msg.seq, commits, ...(stopped ? { stopped } : {}) });
       // A first page also refreshes the Branch dropdown's refs (and drops saved branches that are gone).
-      if (skip === 0) post({ type: 'refs', refs: await run('stagehand.history.refs') ?? [] });
+      if (skip === 0) {
+        post({ type: 'refs', refs: await run('stagehand.history.refs') ?? [] });
+        post({ type: 'authors', ...(await run('stagehand.history.authors') as object ?? { authors: [] }) }); // likewise for User
+      }
     } else if (msg.type === 'commitDetails') {
       post({ type: 'details', details: await run('stagehand.history.commitDetails', msg.hash) });
     } else if (msg.type === 'branchesContaining') {
@@ -291,6 +294,7 @@ export function activate(context: vscode.ExtensionContext): void {
       listCommits(repoDir(), { skip, limit, filter }),
     ),
     vscode.commands.registerCommand('stagehand.history.refs', () => listRefs(repoDir())),
+    vscode.commands.registerCommand('stagehand.history.authors', () => listAuthors(repoDir())),
     vscode.commands.registerCommand('stagehand.history.commitDetails', (hash: string) => commitDetails(repoDir(), hash)),
     vscode.commands.registerCommand('stagehand.history.branchesContaining', (hash: string) => branchesContaining(repoDir(), hash)),
     vscode.commands.registerCommand('stagehand.history.changedFiles', (hash: string | string[]) =>

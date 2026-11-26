@@ -1794,3 +1794,114 @@ test.describe('branch filter', () => {
     expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
   });
 });
+
+test.describe('user filter', () => {
+  type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string; branches?: string[]; authors?: string[] } };
+  const authors = { me: 'Test', authors: ['Ann', 'Annabel', 'bob', 'J. (Jay) Doe', 'Test'] };
+  const setup = async (p: import('@playwright/test').Page, state?: unknown) => {
+    await p.addInitScript((s) => {
+      // Fake VS Code: records posts; the webview state survives the reload like VS Code's does.
+      if (s && !sessionStorage.getItem('state')) sessionStorage.setItem('state', JSON.stringify(s));
+      const w = window as unknown as { posted: unknown[]; acquireVsCodeApi: unknown };
+      w.posted = [];
+      w.acquireVsCodeApi = () => ({
+        postMessage: (m: unknown) => w.posted.push(m),
+        getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? undefined,
+        setState: (st: unknown) => sessionStorage.setItem('state', JSON.stringify(st)),
+      });
+    }, state);
+    await p.goto(page);
+  };
+  const loads = (p: import('@playwright/test').Page) =>
+    p.evaluate(() => (window as unknown as { posted: { type: string }[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
+  const send = (p: import('@playwright/test').Page, msg: unknown) => p.evaluate((m) => window.postMessage(m, '*'), msg);
+  const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
+  const reply = (p: import('@playwright/test').Page, seq: number) => send(p, { type: 'commits', skip: 0, limit: 1000, seq, commits: linear });
+
+  test('lists me first, narrows, ticks authors into the filter, hides the graph, labels the button and ✕ clears it', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1000, height: 500 });
+    await setup(p);
+    await reply(p, 1);
+    await send(p, { type: 'refs', refs: ['HEAD', 'refs/heads/main'] });
+    await send(p, { type: 'authors', ...authors });
+    const button = p.locator('.user-filter .dropdown-button');
+    const clear = p.locator('.user-filter .dropdown-clear');
+    await expect(button).toHaveText('User');
+    await expect(clear).toBeHidden();
+    await expect(p.locator('.graph').first()).toBeVisible();
+    // After the Branch dropdown.
+    expect((await button.boundingBox())!.x).toBeGreaterThan((await p.locator('.branch-filter').boundingBox())!.x);
+
+    await button.click();
+    const items = p.locator('.user-filter .popover-item');
+    await expect(items).toHaveText(['me', 'Ann', 'Annabel', 'bob', 'J. (Jay) Doe', 'Test']);
+    await expect(p.locator('.user-filter .popover-filter')).toBeFocused();
+    await p.locator('.user-filter .popover-filter').fill('ANN');
+    await expect(items).toHaveText(['Ann', 'Annabel']);
+
+    await items.filter({ hasText: /^Ann$/ }).locator('input').check();
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { authors: ['Ann'] } });
+    await expect(button).toHaveText('User: Ann');
+    await expect(clear).toBeVisible();
+    await reply(p, 2);
+    await expect(p.locator('.row')).toHaveCount(25);
+    await expect(p.locator('.graph').first()).toBeHidden(); // an author filter hides the graph
+
+    await p.locator('.user-filter .popover-filter').fill('');
+    await items.filter({ hasText: /^J\. \(Jay\) Doe$/ }).locator('input').check();
+    expect((await loads(p)).at(-1)!.filter).toEqual({ authors: ['Ann', 'J. (Jay) Doe'] });
+    await expect(button).toHaveText('User: 2 selected');
+    await reply(p, 3);
+    await p.screenshot({ path: 'test-results/screenshots/004-user-filter.png' });
+
+    // ✕ clears it and the graph comes back.
+    await clear.click();
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 4 });
+    await expect(button).toHaveText('User');
+    await expect(clear).toBeHidden();
+    await reply(p, 4);
+    await expect(p.locator('.graph').first()).toBeVisible();
+
+    // me: my user.name, labelled "me"; my own name in the list is the same author. (The popover is still open.)
+    await items.first().locator('input').check();
+    expect((await loads(p)).at(-1)!.filter).toEqual({ authors: ['Test'] });
+    await expect(button).toHaveText('User: me');
+    await expect(items.filter({ hasText: /^Test$/ }).locator('input')).toBeChecked();
+  });
+
+  test('combines with the branch and text filters in one filter', async ({ page: p }) => {
+    await setup(p);
+    await reply(p, 1);
+    await send(p, { type: 'refs', refs: ['HEAD', 'refs/heads/main'] });
+    await send(p, { type: 'authors', ...authors });
+    await p.locator('.branch-filter .dropdown-button').click();
+    await p.locator('.branch-filter .popover-item input').nth(1).check();
+    await p.locator('.user-filter .dropdown-button').click();
+    await p.locator('.user-filter .popover-item input').nth(1).check();
+    await p.locator('input.search').fill('Fix');
+    await p.locator('input.search').press('Enter');
+    expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/heads/main'], authors: ['Ann'], text: 'Fix' });
+  });
+
+  test('a saved author no longer in the history is dropped when authors arrive; the graph is hidden from the start', async ({ page: p }) => {
+    await setup(p, { filter: { authors: ['Gone', 'Ann'] } });
+    expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { authors: ['Gone', 'Ann'] } }]);
+    await reply(p, 1);
+    await expect(p.locator('.row')).toHaveCount(25);
+    await expect(p.locator('.graph').first()).toBeHidden();
+    await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: 2 selected');
+    await send(p, { type: 'authors', ...authors });
+    await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: Ann');
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { authors: ['Ann'] } });
+    await p.reload();
+    expect((await loads(p))[0]!.filter).toEqual({ authors: ['Ann'] });
+
+    // me is kept even with no commits of mine yet; others gone turn the filter off.
+    await reply(p, 1);
+    await send(p, { type: 'authors', me: 'Ann', authors: [] });
+    await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: me');
+    await send(p, { type: 'authors', authors: [] });
+    await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User');
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
+  });
+});
