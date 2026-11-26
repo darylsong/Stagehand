@@ -70,16 +70,43 @@ async function classify(cwd: string, err: unknown): Promise<GitError> {
   return new GitError('git', e.stderr?.trim() || e.message || String(err));
 }
 
-/** A page of `git log HEAD --branches --remotes --tags --topo-order` (every ref; a branch's commits stay together, children before parents). Throws GitError. */
-export async function listCommits(cwd: string, { skip = 0, limit = 1000 } = {}): Promise<Commit[]> {
+/** Filters for the commit list; empty or missing fields mean "no filter". */
+export interface LogFilter { text?: string; branches?: string[]; authors?: string[] }
+
+const REVS = ['HEAD', '--branches', '--remotes', '--tags'];
+
+/**
+ * A page of `git log HEAD --branches --remotes --tags --topo-order` (every ref; a branch's commits stay together, children before parents).
+ * `filter.text` keeps commits whose full message contains it (ignoring case, literally); if it is also a hash prefix of a listed
+ * commit, that commit comes first, once. `skip` counts rows of that combined list. Throws GitError.
+ */
+export async function listCommits(cwd: string, { skip = 0, limit = 1000, filter = {} as LogFilter } = {}): Promise<Commit[]> {
   try {
-    const out = await git(cwd, [
-      'log', '-z', `--format=${LOG_FIELDS.join('%x00')}`, `--skip=${skip}`, `--max-count=${limit}`, '--decorate=full', '--topo-order', 'HEAD', '--branches', '--remotes', '--tags', '--',
+    const grep = filter.text ? [`--grep=${filter.text}`, '-i', '-F'] : [];
+    const log = async (format: string, s: number, n: number) => n <= 0 ? '' : git(cwd, [
+      'log', '-z', `--format=${format}`, `--skip=${s}`, `--max-count=${n}`, '--decorate=full', '--topo-order', ...grep, ...REVS, '--',
     ]);
-    return parseLog(out);
+    const page = async (s: number, n: number) => parseLog(await log(LOG_FIELDS.join('%x00'), s, n));
+    const hit = filter.text ? await hashMatch(cwd, filter.text) : undefined;
+    if (!hit) return await page(skip, limit);
+    // The list is [hit, ...matches without hit]; map the page back onto the message matches.
+    const drop = (cs: Commit[]) => cs.filter((c) => c.hash !== hit.hash);
+    if (skip === 0) return [hit, ...drop(await page(0, limit))].slice(0, limit);
+    const before = (await log('%H', 0, skip - 1)).split('\0').includes(hit.hash); // hit among the matches already passed
+    return before ? page(skip, limit) : drop(await page(skip - 1, limit + 1)).slice(0, limit);
   } catch (err) {
     throw await classify(cwd, err);
   }
+}
+
+/** The listed commit that `text` (4–40 hex chars) is a unique hash prefix of, if any. */
+async function hashMatch(cwd: string, text: string): Promise<Commit | undefined> {
+  if (!/^[0-9a-f]{4,40}$/i.test(text)) return undefined;
+  const hash = await git(cwd, ['rev-parse', '--verify', '-q', `${text}^{commit}`]).then((o) => o.trim(), () => '');
+  if (!hash.startsWith(text.toLowerCase())) return undefined; // ambiguous, unknown, or a ref name that happens to be hex
+  // Listed: reachable from the log's refs (nothing left once they're excluded).
+  if (await git(cwd, ['rev-list', '-1', hash, '--not', ...REVS, '--'])) return undefined;
+  return parseLog(await git(cwd, ['log', '-z', '-1', `--format=${LOG_FIELDS.join('%x00')}`, '--decorate=full', hash, '--']))[0];
 }
 
 /** Parses `git log -z` output whose fields are LOG_FIELDS joined by NUL. */

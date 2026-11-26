@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listCommits, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, type ChangedFile, type ErrorKind,
+  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listCommits, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, type ChangedFile, type ErrorKind, type LogFilter,
 } from '../core/git';
 
 /** The first workspace folder's path; throws the 'no-folder' GitError when there is none. */
@@ -17,7 +17,7 @@ type Run = (command: string, ...args: unknown[]) => Thenable<unknown>;
 const runCommand: Run = (command, ...args) => vscode.commands.executeCommand(command, ...args);
 
 type WebviewMessage = {
-  type: string; skip?: number; limit?: number; hash?: string | string[]; text?: string; message?: string; file?: ChangedFile; preview?: boolean;
+  type: string; skip?: number; limit?: number; filter?: LogFilter; seq?: number; hash?: string | string[]; text?: string; message?: string; file?: ChangedFile; preview?: boolean;
 };
 
 /** `stagehand:/<path>?<rev>`; an empty rev means the file doesn't exist on that side. */
@@ -154,10 +154,11 @@ export async function handleMessage(
     if (msg.type === 'loadCommits') {
       const skip = msg.skip ?? 0;
       const limit = msg.limit ?? 1000;
-      const commits = (await run('stagehand.history.loadCommits', { skip, limit })) ?? [];
+      const commits = (await run('stagehand.history.loadCommits', { skip, limit, filter: msg.filter })) ?? [];
       // A first page (load or refresh) also carries a stopped revert/cherry-pick ({op, at}), for the banner.
       const stopped = skip === 0 ? await run('stagehand.history.sequencerState') : undefined;
-      post({ type: 'commits', skip, limit, commits, ...(stopped ? { stopped } : {}) });
+      // seq: echoed so the webview can drop replies to requests it has since replaced.
+      post({ type: 'commits', skip, limit, seq: msg.seq, commits, ...(stopped ? { stopped } : {}) });
     } else if (msg.type === 'commitDetails') {
       post({ type: 'details', details: await run('stagehand.history.commitDetails', msg.hash) });
     } else if (msg.type === 'branchesContaining') {
@@ -169,10 +170,8 @@ export async function handleMessage(
     } else if (msg.type === 'openDiff') {
       await run('stagehand.history.openDiff', msg.hash, msg.file, msg.preview);
     } else if (msg.type === 'checkout') {
-      // Reload the first page so the HEAD marker moves.
-      if (await run('stagehand.history.checkout', msg.hash)) {
-        post({ type: 'commits', skip: 0, limit: 1000, commits: (await run('stagehand.history.loadCommits', { skip: 0, limit: 1000 })) ?? [] });
-      }
+      // The webview reloads (with its filter) so the HEAD marker moves.
+      if (await run('stagehand.history.checkout', msg.hash)) post({ type: 'refresh' });
     } else if (['revert', 'cherryPick', 'sequencerContinue', 'sequencerAbort'].includes(msg.type)) {
       try {
         await run(`stagehand.${msg.type}`, ...(msg.hash ? [msg.hash] : []));
@@ -286,8 +285,8 @@ export function historyView(webviewDir: vscode.Uri): vscode.WebviewViewProvider 
 export function activate(context: vscode.ExtensionContext): void {
   const webviewDir = vscode.Uri.joinPath(context.extensionUri, 'out', 'webview');
   context.subscriptions.push(
-    vscode.commands.registerCommand('stagehand.history.loadCommits', ({ skip = 0, limit = 1000 } = {}) =>
-      listCommits(repoDir(), { skip, limit }),
+    vscode.commands.registerCommand('stagehand.history.loadCommits', ({ skip = 0, limit = 1000, filter = {} as LogFilter } = {}) =>
+      listCommits(repoDir(), { skip, limit, filter }),
     ),
     vscode.commands.registerCommand('stagehand.history.commitDetails', (hash: string) => commitDetails(repoDir(), hash)),
     vscode.commands.registerCommand('stagehand.history.branchesContaining', (hash: string) => branchesContaining(repoDir(), hash)),

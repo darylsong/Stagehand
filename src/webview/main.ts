@@ -1,9 +1,9 @@
-import type { ChangedFile, Commit, CommitDetails, ErrorKind } from '../core/git';
+import type { ChangedFile, Commit, CommitDetails, ErrorKind, LogFilter } from '../core/git';
 import { fileTree, type TreeNode } from '../core/fileTree';
 import { graph, type GraphRow, type Lanes } from '../core/graph';
 
 export type Message =
-  | { type: 'commits'; skip: number; limit?: number; commits: Commit[]; stopped?: { op: 'revert' | 'cherry-pick'; at: string } }
+  | { type: 'commits'; skip: number; limit?: number; seq?: number; commits: Commit[]; stopped?: { op: 'revert' | 'cherry-pick'; at: string } }
   | { type: 'sequencerError'; message: string }
   | { type: 'refresh'; external?: boolean } // external: from the ref watcher; the reply keeps the notice
   | { type: 'edited'; hash: string; newHash: string }
@@ -12,13 +12,16 @@ export type Message =
   | { type: 'changedFiles'; hash: string | string[]; files: ChangedFile[]; gap?: number; error?: string }
   | { type: 'error'; kind: ErrorKind; message: string };
 
-/** Splitter positions in px, kept in the webview state (VS Code restores it when the view reloads). */
+/** Splitter positions in px and the filter, kept in the webview state (VS Code restores it when the view reloads). */
 type Column = 'author' | 'date' | 'hash';
-interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Column, number>> }
+interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Column, number>>; filter?: LogFilter }
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void; getState?(): Layout | undefined; setState?(s: Layout): void };
 // Standalone (browser/Playwright) there is no VS Code API; tests post messages directly.
 const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : undefined;
 const post = (msg: unknown) => vscode?.postMessage(msg);
+const layout: Layout = vscode?.getState?.() ?? {};
+const save = () => vscode?.setState?.(layout);
+const filtered = () => Object.values(layout.filter ?? {}).some((v) => v?.length);
 
 const DAY = 86400000;
 const dayNumber = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY; // local calendar day
@@ -128,6 +131,7 @@ let details: CommitDetails | undefined; // the details last shown in the pane
 let editing: string | undefined; // the commit whose message dialog waits for its details
 let renamed: { from: string; to: string } | undefined; // an edited commit's new hash, for the next first page to select
 let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
+let seq = 0; // the latest loadCommits request; replies to older ones are dropped
 
 const isHead = (c: Commit) => c.refs.some((r) => r === 'HEAD' || r.startsWith('HEAD -> '));
 
@@ -231,16 +235,64 @@ function showEditor(d: CommitDetails): void {
   box.focus();
 }
 
-/** Reloads every loaded commit (at least a page); the skip-0 reply keeps the selection. */
-function refresh(): void {
+/** Asks for a page of commits with the current filter. */
+function load(skip: number, limit: number): void {
   loading = true;
-  // ponytail: reloads all loaded rows in one request; fine for tens of thousands, page it if that gets slow.
-  post({ type: 'loadCommits', skip: 0, limit: Math.max(PAGE, commits.length) });
+  post({ type: 'loadCommits', skip, limit, seq: ++seq, ...(filtered() ? { filter: layout.filter } : {}) });
 }
 
-function loadMore(): void {
-  loading = true;
-  post({ type: 'loadCommits', skip: commits.length, limit: PAGE });
+/** Reloads every loaded commit (at least a page); the skip-0 reply keeps the selection. */
+function refresh(): void {
+  // ponytail: reloads all loaded rows in one request; fine for tens of thousands, page it if that gets slow.
+  load(0, Math.max(PAGE, commits.length));
+}
+
+const loadMore = () => load(commits.length, PAGE);
+
+/** Sets the search text (trimmed; empty clears it) and, if it changed, saves it and reloads from the first page. */
+function setText(value: string): void {
+  const text = value.trim() || undefined;
+  if (text === layout.filter?.text) return;
+  layout.filter = { ...layout.filter, text };
+  applyFilter();
+}
+
+/** Saves the filter and reloads from the first page; the reply keeps the selected commits still listed. */
+function applyFilter(): void {
+  save();
+  document.querySelector('.main')?.classList.toggle('no-graph', !!layout.filter?.text); // a text-filtered list's commits aren't connected
+  load(0, PAGE);
+}
+
+/** The toolbar's search box: runs 300 ms after typing stops, at once on Enter; Escape or its ✕ clears it. */
+function searchBox(): HTMLInputElement {
+  const box = Object.assign(document.createElement('input'), {
+    type: 'search', className: 'search', placeholder: 'Search message or hash', value: layout.filter?.text ?? '', spellcheck: false,
+  });
+  box.setAttribute('aria-label', 'Search commits');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const now = () => {
+    clearTimeout(timer);
+    setText(box.value);
+  };
+  box.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(now, 300);
+  });
+  box.addEventListener('search', now); // Chromium: the ✕ (and Enter, Escape)
+  box.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') box.value = '';
+    if (e.key === 'Enter' || e.key === 'Escape') now();
+  });
+  return box;
+}
+
+/** Clears every filter and reloads. */
+function clearFilters(): void {
+  const box = document.querySelector<HTMLInputElement>('.search');
+  if (box) box.value = '';
+  layout.filter = {};
+  applyFilter();
 }
 
 /** Renders only the rows in (and just around) the viewport; requests the next page near the end. */
@@ -265,6 +317,13 @@ function renderRows(list: HTMLElement): void {
     date.title = new Date(c.authorDate).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long' });
     row.append(graphCell(graphRows[i]!, head), title, cell('author', c.authorName), date, cell('hash', c.hash.slice(0, 8)));
     els.push(row);
+  }
+  if (!commits.length && filtered() && !loading) {
+    const link = Object.assign(document.createElement('button'), { className: 'clear-filters', textContent: 'Clear filters' });
+    link.addEventListener('click', clearFilters);
+    const empty = cell('empty', 'No commits match the filters. ');
+    empty.append(link);
+    els.push(empty);
   }
   rows.replaceChildren(...els);
   // The header's graph gap matches the top row's graph, so Subject starts where its subject does.
@@ -531,6 +590,7 @@ export function render(root: HTMLElement, msg: Message): void {
     refresh();
     return;
   }
+  if (msg.seq !== undefined && msg.seq < seq) return; // a reply to a request since replaced (e.g. an older search)
   loading = false;
   done = msg.commits.length < (msg.limit ?? PAGE);
   const existing = root.querySelector<HTMLElement>('.commits');
@@ -609,7 +669,7 @@ function fitColumns(list: HTMLElement): void {
 }
 
 /** The header above the list: Subject, then Author, Date and Hash, each with a draggable left border (double-click resets). */
-function listHeader(main: HTMLElement, list: HTMLElement, layout: Layout, save: () => void): HTMLElement {
+function listHeader(main: HTMLElement, list: HTMLElement): HTMLElement {
   const header = document.createElement('div');
   header.className = 'list-header';
   const subject = cell('head-subject', 'Subject');
@@ -699,10 +759,8 @@ function build(root: HTMLElement): HTMLElement {
   info.className = 'info';
   const files = document.createElement('div');
   files.className = 'files';
-  const layout: Layout = vscode?.getState?.() ?? {};
   if (layout.paneWidth) pane.style.width = `${layout.paneWidth}px`;
   if (layout.filesHeight) files.style.height = `${layout.filesHeight}px`;
-  const save = () => vscode?.setState?.(layout);
   // Files on top, details below; CSS max-width/max-height keep a saved size inside a smaller window.
   pane.append(files, splitter('horizontal', (e) => {
     layout.filesHeight = Math.max(40, Math.round(e.clientY - pane.getBoundingClientRect().top));
@@ -715,12 +773,12 @@ function build(root: HTMLElement): HTMLElement {
   button.textContent = '↻ Refresh';
   button.title = 'Reload the history';
   button.addEventListener('click', refresh);
-  toolbar.append(button);
+  toolbar.append(searchBox(), button);
   const main = document.createElement('div');
-  main.className = 'main';
+  main.className = layout.filter?.text ? 'main no-graph' : 'main';
   const notice = document.createElement('div');
   notice.className = 'notice';
-  main.append(toolbar, notice, listHeader(main, list, layout, save), list);
+  main.append(toolbar, notice, listHeader(main, list), list);
   new ResizeObserver(() => fitColumns(list)).observe(list);
   root.replaceChildren(main, splitter('vertical', (e) => {
     layout.paneWidth = Math.max(150, Math.round(root.getBoundingClientRect().right - e.clientX));
@@ -761,5 +819,5 @@ if (app) {
     const list = app.querySelector<HTMLElement>('.commits');
     if (list) renderRows(list);
   });
-  post({ type: 'loadCommits', skip: 0, limit: PAGE });
+  load(0, PAGE);
 }

@@ -10,6 +10,11 @@
     .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
     .toolbar { flex: none; display: flex; justify-content: flex-end; padding: 2px 8px; border-bottom: 1px solid var(--vscode-panel-border, #ccc); }
     .refresh { font: inherit; color: var(--vscode-foreground, #333); background: none; border: none; padding: 1px 6px; cursor: pointer; }
+    .search { flex: 0 1 240px; min-width: 80px; margin-right: auto; font: inherit; color: var(--vscode-input-foreground, #333); background: var(--vscode-input-background, #fff); border: 1px solid var(--vscode-input-border, #ccc); padding: 1px 4px; }
+    .search:focus { outline: 1px solid var(--vscode-focusBorder, #0090f1); outline-offset: -1px; }
+    .no-graph :is(.graph, .head-graph) { display: none; }
+    .empty { display: block; padding: 8px; color: var(--vscode-descriptionForeground, #717171); }
+    .clear-filters { font: inherit; color: var(--vscode-textLink-foreground, #006ab1); background: none; border: none; padding: 0; cursor: pointer; text-decoration: underline; }
     .refresh:hover { background: var(--vscode-toolbar-hoverBackground, #e0e0e0); }
     .commits { flex: 1; min-height: 0; overflow: auto; outline: none; position: relative; }
     .spacer { width: 1px; }

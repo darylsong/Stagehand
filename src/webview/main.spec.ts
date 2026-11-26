@@ -42,7 +42,7 @@ test('inside VS Code it asks for the first page once on load', async ({ page: p 
   await p.evaluate((c) => window.postMessage({ type: 'commits', skip: 0, commits: c }, '*'), commits);
   await expect(p.locator('.row')).toHaveCount(25);
   const posted = await p.evaluate(() => (window as unknown as { posted: unknown[] }).posted);
-  expect(posted).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000 }]);
+  expect(posted).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }]);
   await p.screenshot({ path: 'test-results/screenshots/list-initial-load.png' });
 });
 
@@ -560,7 +560,7 @@ test('a 50k-commit history renders only the visible rows and pages in more at th
   await scrollTo(25_000 * 22);
   await expect(row(25_000)).toBeInViewport();
   expect(await p.locator('.row').count()).toBeLessThan(200);
-  expect(await loads()).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000 }]);
+  expect(await loads()).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }]);
   await p.screenshot({ path: 'test-results/screenshots/mid-scroll.png' });
 
   // Scrolling around the end while the request is in flight doesn't send it again.
@@ -569,8 +569,8 @@ test('a 50k-commit history renders only the visible rows and pages in more at th
     await expect(row(visible)).toBeInViewport();
   }
   expect(await loads()).toEqual([
-    { type: 'loadCommits', skip: 0, limit: 1000 },
-    { type: 'loadCommits', skip: 50_000, limit: 1000 },
+    { type: 'loadCommits', skip: 0, limit: 1000, seq: 1 },
+    { type: 'loadCommits', skip: 50_000, limit: 1000, seq: 2 },
   ]);
   expect(await p.locator('.row').count()).toBeLessThan(200);
 
@@ -578,7 +578,7 @@ test('a 50k-commit history renders only the visible rows and pages in more at th
   await postPage(50_000, 1000);
   await scrollTo('bottom');
   await expect(row(50_999).locator('.subject')).toHaveText('Commit 50999');
-  expect((await loads()).at(-1)).toEqual({ type: 'loadCommits', skip: 51_000, limit: 1000 });
+  expect((await loads()).at(-1)).toEqual({ type: 'loadCommits', skip: 51_000, limit: 1000, seq: 3 });
 
   // A short page means the end: no more requests.
   await postPage(51_000, 10);
@@ -611,7 +611,7 @@ test('a refresh keeps the selected commits that still exist and the pane on them
   await clearPosted();
   await p.locator('button.refresh').click();
   await p.evaluate(() => window.postMessage({ type: 'refresh' }, '*'));
-  await expect.poll(posted).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000 }, { type: 'loadCommits', skip: 0, limit: 1000 }]);
+  await expect.poll(posted).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 }, { type: 'loadCommits', skip: 0, limit: 1000, seq: 3 }]);
 
   // A new commit on top: the selected commit moved down one row and stays selected; the pane stays on it.
   await clearPosted();
@@ -663,13 +663,13 @@ test('a refresh after paging reloads every loaded commit in one request', async 
   await p.evaluate(() => { (window as unknown as { posted: unknown[] }).posted = []; });
   await p.evaluate(() => window.postMessage({ type: 'refresh' }, '*'));
   await expect.poll(() => p.evaluate(() => (window as unknown as { posted: unknown[] }).posted))
-    .toEqual([{ type: 'loadCommits', skip: 0, limit: 1500 }]);
+    .toEqual([{ type: 'loadCommits', skip: 0, limit: 1500, seq: 2 }]);
   // One commit was dropped meanwhile: 1499 < limit 1500 means that's the end, so scrolling to the bottom asks for nothing.
   await p.evaluate((c) => window.postMessage({ type: 'commits', skip: 0, limit: 1500, commits: c }, '*'), many.slice(1));
   await expect(p.locator('.spacer')).toHaveAttribute('style', /height: 32978px/);
   await p.locator('.commits').evaluate((el) => { el.scrollTop = el.scrollHeight; });
   await expect(p.locator('.row[data-index="1498"]')).toBeVisible();
-  expect(await p.evaluate(() => (window as unknown as { posted: unknown[] }).posted)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1500 }]);
+  expect(await p.evaluate(() => (window as unknown as { posted: unknown[] }).posted)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1500, seq: 2 }]);
 });
 
 test('changed files show as a tree: folders expanded, chains merged, counts, collapsible by click and Enter', async ({ page: p }) => {
@@ -1165,7 +1165,7 @@ test('Edit Commit Message… (menu and F2) for one commit in HEAD; the dialog pr
   const fresh = (i: number) => `ed${i}${'0'.repeat(37)}`;
   const rewritten = history.map((c, i) => (i <= 2 ? { ...c, hash: fresh(i), subject: i === 2 ? 'Saved by click' : c.subject } : c));
   await send({ type: 'edited', hash: commits[2]!.hash, newHash: fresh(2) });
-  await expect.poll(async () => (await posted()).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000 });
+  await expect.poll(async () => (await posted()).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
   await send({ type: 'commits', skip: 0, limit: 1000, commits: rewritten });
   await expect(p.locator('.row.selected .hash')).toHaveText([fresh(2).slice(0, 8)]);
   expect((await posted()).filter((m) => m.type === 'commitDetails').at(-1)).toEqual({ type: 'commitDetails', hash: fresh(2) });
@@ -1508,13 +1508,13 @@ test('→ on a commit whose parent is not loaded yet loads pages until it is, th
   const pages = async () => (await p.evaluate(() => (window as unknown as { posted: { type: string }[] }).posted))
     .filter((m) => m.type === 'loadCommits');
   await send({ type: 'commits', skip: 0, limit: 40, commits: chain.slice(0, 40) });
-  await expect.poll(pages).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000 }, { type: 'loadCommits', skip: 40, limit: 1000 }]); // the usual prefetch
+  await expect.poll(pages).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, { type: 'loadCommits', skip: 40, limit: 1000, seq: 2 }]); // the usual prefetch
   await p.locator('.row').nth(0).click();
   await p.keyboard.press('ArrowRight');
   expect(await pages()).toHaveLength(2); // the page already on its way isn't asked twice
   await send({ type: 'commits', skip: 40, limit: 10, commits: chain.slice(40, 50) }); // not there yet: ask again
   await expect.poll(pages).toHaveLength(3);
-  expect((await pages())[2]).toEqual({ type: 'loadCommits', skip: 50, limit: 1000 });
+  expect((await pages())[2]).toEqual({ type: 'loadCommits', skip: 50, limit: 1000, seq: 3 });
   await expect(p.locator('.row.selected')).toHaveAttribute('data-index', '0');
   await send({ type: 'commits', skip: 50, limit: 1000, commits: chain.slice(50) });
   const target = p.locator('.row[data-index="60"]');
@@ -1541,9 +1541,9 @@ test('→ far from the end of a long list asks for the next page itself, and aga
   await p.locator('.row').nth(0).click();
   expect(await pages()).toHaveLength(1); // only the initial request: no prefetch this far from the end
   await p.keyboard.press('ArrowRight');
-  expect((await pages()).slice(1)).toEqual([{ type: 'loadCommits', skip: 300, limit: 1000 }]);
+  expect((await pages()).slice(1)).toEqual([{ type: 'loadCommits', skip: 300, limit: 1000, seq: 2 }]);
   await send({ type: 'commits', skip: 300, limit: 30, commits: chain.slice(300, 330) }); // not there yet
-  await expect.poll(async () => (await pages()).slice(2)).toEqual([{ type: 'loadCommits', skip: 330, limit: 1000 }]);
+  await expect.poll(async () => (await pages()).slice(2)).toEqual([{ type: 'loadCommits', skip: 330, limit: 1000, seq: 3 }]);
   await expect(p.locator('.row.selected')).toHaveAttribute('data-index', '0');
   await send({ type: 'commits', skip: 330, limit: 1000, commits: chain.slice(330) });
   const target = p.locator('.row[data-index="350"]');
@@ -1561,4 +1561,126 @@ test('→ far from the end of a long list asks for the next page itself, and aga
   await p.keyboard.press('ArrowRight');
   expect(await pages()).toHaveLength(before);
   await expect(p.locator('.row.selected')).toHaveAttribute('data-index', '4');
+});
+
+test.describe('text search', () => {
+  type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string } };
+  const setup = async (p: import('@playwright/test').Page) => {
+    await p.addInitScript(() => {
+      // Fake VS Code: records posts; the webview state survives the reload like VS Code's does.
+      const w = window as unknown as { posted: unknown[]; acquireVsCodeApi: unknown };
+      w.posted = [];
+      w.acquireVsCodeApi = () => ({
+        postMessage: (m: unknown) => w.posted.push(m),
+        getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? undefined,
+        setState: (s: unknown) => sessionStorage.setItem('state', JSON.stringify(s)),
+      });
+    });
+    await p.clock.install();
+    await p.goto(page);
+  };
+  const loads = (p: import('@playwright/test').Page) =>
+    p.evaluate(() => (window as unknown as { posted: { type: string }[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
+  const reply = (p: import('@playwright/test').Page, seq: number | undefined, c: Commit[]) =>
+    p.evaluate(([s, list]) => window.postMessage({ type: 'commits', skip: 0, limit: 1000, seq: s, commits: list }, '*'), [seq, c] as const);
+  // A linear history, so every row draws a graph.
+  const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
+  const subjects = (p: import('@playwright/test').Page) => p.locator('.row .subject');
+
+  test('runs 300 ms after typing stops, at once on Enter; Escape and the ✕ clear it', async ({ page: p }) => {
+    await setup(p);
+    await reply(p, 1, linear);
+    const box = p.locator('input.search');
+    await box.pressSequentially('Fix');
+    await p.clock.runFor(299);
+    expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }]);
+    await p.clock.runFor(1);
+    expect((await loads(p)).slice(1)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { text: 'Fix' } }]);
+
+    await box.pressSequentially(' parser');
+    await box.press('Enter');
+    expect((await loads(p)).slice(2)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 3, filter: { text: 'Fix parser' } }]);
+    await p.clock.runFor(1000);
+    expect(await loads(p)).toHaveLength(3); // Enter cancelled the pending search
+
+    await box.press('Escape');
+    await expect(box).toHaveValue('');
+    expect((await loads(p)).slice(3)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 4 }]);
+
+    await box.fill('Commit');
+    await box.press('Enter');
+    expect(await loads(p)).toHaveLength(5);
+    const b = (await box.boundingBox())!;
+    await p.mouse.click(b.x + b.width - 10, b.y + b.height / 2); // the native ✕ at the box's right end
+    await expect(box).toHaveValue('');
+    expect((await loads(p)).slice(5)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 6 }]);
+  });
+
+  test('graph hidden while text is set; selection kept where still listed; late replies to older searches ignored; empty state clears', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1000, height: 500 });
+    await setup(p);
+    await reply(p, 1, linear);
+    await expect(p.locator('.graph').first()).toBeVisible();
+    await p.locator('.row').nth(2).click();
+    await p.locator('.row').nth(5).click({ modifiers: ['ControlOrMeta'] });
+    await expect(p.locator('.row.selected')).toHaveCount(2);
+
+    const box = p.locator('input.search');
+    await box.fill('Commit number');
+    await box.press('Enter');
+    await expect(p.locator('.graph').first()).toBeHidden();
+    await expect(p.locator('.head-graph')).toBeHidden();
+    // Commit 2 is still listed, commit 5 isn't: only commit 2 stays selected.
+    await reply(p, 2, [linear[1]!, linear[2]!, linear[3]!]);
+    await expect(subjects(p)).toHaveText(['Commit number 1', 'Commit number 2', 'Commit number 3']);
+    await expect(p.locator('.row.selected .subject')).toHaveText(['Commit number 2']);
+    await expect(p.locator('.graph').first()).toBeHidden();
+
+    await box.fill('Commit number 7');
+    await box.press('Enter');
+    await box.fill('Commit number 9');
+    await box.press('Enter');
+    await reply(p, 4, [linear[9]!]);
+    await expect(subjects(p)).toHaveText(['Commit number 9']);
+    await reply(p, 3, [linear[7]!]); // late: the reply to the older search
+    // Messages are handled in order: once this marker shows, the late reply has been handled (and dropped).
+    await p.evaluate(() => window.postMessage({ type: 'sequencerError', message: 'marker' }, '*'));
+    await expect(p.locator('.sequencer-error')).toHaveText('marker');
+    await expect(subjects(p)).toHaveText(['Commit number 9']);
+
+    await box.fill('no such commit');
+    await box.press('Enter');
+    await reply(p, 5, []);
+    await expect(p.locator('.empty')).toContainText('No commits match the filters');
+    await p.screenshot({ path: 'test-results/screenshots/002-text-search-empty.png' });
+    await p.locator('.empty .clear-filters').click();
+    await expect(box).toHaveValue('');
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 6 });
+    await reply(p, 6, linear);
+    await expect(p.locator('.row')).not.toHaveCount(0);
+    await expect(p.locator('.empty')).toHaveCount(0);
+    await expect(p.locator('.graph').first()).toBeVisible();
+  });
+
+  test('the search text survives a reload: the box holds it and the first request is filtered; refresh keeps it', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1000, height: 400 });
+    await setup(p);
+    await reply(p, 1, linear);
+    await p.locator('input.search').fill('parser');
+    await p.locator('input.search').press('Enter');
+    await p.reload();
+    expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { text: 'parser' } }]);
+    await reply(p, 1, [linear[0]!]);
+    await expect(p.locator('input.search')).toHaveValue('parser');
+    await expect(p.locator('.graph').first()).toBeHidden();
+    // The refresh button and the ref watcher's refresh reload with the filter.
+    await p.locator('button.refresh').click();
+    await p.evaluate(() => window.postMessage({ type: 'refresh', external: true }, '*'));
+    await expect.poll(async () => (await loads(p)).slice(1)).toEqual([
+      { type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { text: 'parser' } },
+      { type: 'loadCommits', skip: 0, limit: 1000, seq: 3, filter: { text: 'parser' } },
+    ]);
+    await reply(p, 3, [linear[0]!]);
+    await p.screenshot({ path: 'test-results/screenshots/002-text-search.png' });
+  });
 });

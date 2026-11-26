@@ -161,6 +161,20 @@ suite('webview message handling', () => {
     assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['init']);
   });
 
+  test('loadCommits with a text filter returns exactly the commits whose message contains it; the reply echoes seq', async () => {
+    const all = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', {});
+    for (const text of ['MOD', 'i', 'nothing like this']) {
+      const want = all.filter((c) => c.subject.toLowerCase().includes(text.toLowerCase())).map((c) => c.hash);
+      const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { text } });
+      assert.deepStrictEqual(got.map((c) => c.hash), want, text);
+    }
+    assert.ok(all.some((c) => c.subject === 'modify'));
+    const replies: { seq?: number; commits: Commit[] }[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 7, filter: { text: 'modify' } }, (r) => replies.push(r as { seq?: number; commits: Commit[] }));
+    assert.strictEqual(replies[0]!.seq, 7);
+    assert.deepStrictEqual(replies[0]!.commits.map((c) => c.subject), ['modify']);
+  });
+
   test('a failure replies with an error message', async () => {
     const replies: unknown[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r), async () => {
@@ -491,16 +505,18 @@ suite('checkout', () => {
     }
   });
 
-  test('a checkout message runs the command and reposts the commits so the HEAD marker moves', async () => {
+  test('a checkout message runs the command and asks the webview to reload (keeping its filter), so the HEAD marker moves', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
-    const replies: { type: string; commits?: Commit[] }[] = [];
-    await handleMessage({ type: 'checkout', hash: init.hash }, (r) => replies.push(r as { type: string }));
-    assert.deepStrictEqual(replies.map((r) => r.type), ['commits']);
     // Both commits share a timestamp, so match by hash rather than list order.
-    const refs = (r: { commits?: Commit[] }) => Object.fromEntries(r.commits!.map((c) => [c.hash, c.refs]));
-    assert.deepStrictEqual(refs(replies[0]!), { [init.hash]: ['HEAD'], [modify.hash]: ['refs/heads/integration-branch'] });
-    await handleMessage({ type: 'checkout', hash: modify.hash }, (r) => replies.push(r as { type: string }));
-    assert.deepStrictEqual(refs(replies[1]!), { [init.hash]: [], [modify.hash]: ['HEAD -> refs/heads/integration-branch'] });
+    const refs = async () => Object.fromEntries((await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', {})).map((c) => [c.hash, c.refs]));
+    const replies: unknown[] = [];
+    await handleMessage({ type: 'checkout', hash: init.hash }, (r) => replies.push(r));
+    assert.deepStrictEqual(replies, [{ type: 'refresh' }]);
+    assert.deepStrictEqual(await refs(), { [init.hash]: ['HEAD'], [modify.hash]: ['refs/heads/integration-branch'] });
+    const again: unknown[] = [];
+    await handleMessage({ type: 'checkout', hash: modify.hash }, (r) => again.push(r));
+    assert.deepStrictEqual(again, [{ type: 'refresh' }]);
+    assert.deepStrictEqual(await refs(), { [init.hash]: [], [modify.hash]: ['HEAD -> refs/heads/integration-branch'] });
   });
 
   test('a refused checkout message posts nothing', async () => {
