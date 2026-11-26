@@ -1905,3 +1905,129 @@ test.describe('user filter', () => {
     expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
   });
 });
+
+test.describe('column chooser', () => {
+  const setup = async (p: import('@playwright/test').Page, state?: unknown) => {
+    await p.addInitScript((s) => {
+      // Fake VS Code webview state: survives the reload like VS Code's does.
+      if (s && !sessionStorage.getItem('state')) sessionStorage.setItem('state', JSON.stringify(s));
+      (window as unknown as { acquireVsCodeApi: unknown }).acquireVsCodeApi = () => ({
+        postMessage: () => {},
+        getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? undefined,
+        setState: (st: unknown) => sessionStorage.setItem('state', JSON.stringify(st)),
+      });
+    }, state);
+    await p.goto(page);
+  };
+  const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
+  const load = async (p: import('@playwright/test').Page) => {
+    await p.evaluate((c) => window.postMessage({ type: 'commits', skip: 0, commits: c }, '*'), linear);
+    await expect(p.locator('.row').first()).toBeVisible();
+    await settled(p);
+  };
+  const width = (p: import('@playwright/test').Page, sel: string) => p.locator(sel).first().evaluate((e) => e.getBoundingClientRect().width);
+  const boxes = (p: import('@playwright/test').Page) => p.locator('.column-chooser .popover-item input')
+    .evaluateAll((els) => els.map((e) => [(e as HTMLInputElement).value, (e as HTMLInputElement).checked]));
+  const toggle = async (p: import('@playwright/test').Page, col: string) => {
+    if (await p.locator('.column-chooser .popover').isHidden()) await p.locator('.column-chooser .dropdown-button').click();
+    await p.locator(`.column-chooser input[value="${col}"]`).click();
+    await settled(p);
+  };
+  const state = (p: import('@playwright/test').Page) => p.evaluate(() => JSON.parse(sessionStorage.getItem('state') ?? '{}'));
+  /** Each shown header cell starts within 1px of the first row's matching cell. */
+  const aligned = async (p: import('@playwright/test').Page) => {
+    for (const [head, sel] of [['graph', '.graph'], ['subject', '.subject'], ['author', '.author'], ['date', '.date'], ['hash', '.hash']]) {
+      const h = p.locator(`.head-${head}`);
+      const r = p.locator(`.row:first-child ${sel}`);
+      expect(await h.isVisible(), head).toBe(await r.isVisible());
+      if (!(await r.isVisible())) continue;
+      expect(Math.abs((await h.boundingBox())!.x - (await r.boundingBox())!.x), head).toBeLessThanOrEqual(1);
+    }
+  };
+
+  test('unticking hides a column and its header, the subject takes the space; re-ticking restores the saved width; aligned throughout', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1400, height: 400 });
+    await setup(p, { columns: { author: 180, date: 120, hash: 90 } });
+    await load(p);
+    await expect(p.locator('.column-chooser .dropdown-button')).toHaveText('Columns');
+    await expect(p.locator('.column-chooser .dropdown-clear')).toBeHidden();
+    await p.locator('.column-chooser .dropdown-button').click();
+    await expect(p.locator('.column-chooser .popover-item')).toHaveText(['Graph', 'Author', 'Date', 'Hash']);
+    expect(await boxes(p)).toEqual([['graph', true], ['author', true], ['date', true], ['hash', true]]);
+    await aligned(p);
+    for (const col of ['graph', 'author', 'date', 'hash']) {
+      const [before, subject] = [await width(p, `.row .${col}`), await width(p, '.row .title')];
+      expect(before, col).toBeGreaterThan(0);
+      await toggle(p, col);
+      await expect(p.locator(`.row .${col}`).first()).toBeHidden();
+      expect(await p.locator(`.row .${col}`).evaluateAll((els) => els.filter((e) => (e as HTMLElement).offsetParent).length), col).toBe(0);
+      await expect(p.locator(`.head-${col}`)).toBeHidden();
+      expect(await width(p, '.row .title'), col).toBeGreaterThan(subject + before);
+      expect((await boxes(p)).find(([v]) => v === col)![1]).toBe(false);
+      expect((await state(p)).hidden).toEqual([col]);
+      await aligned(p);
+      await toggle(p, col);
+      await expect(p.locator(`.head-${col}`)).toBeVisible();
+      expect(await width(p, `.row .${col}`), col).toBe(before);
+      expect(await width(p, '.row .title'), col).toBe(subject);
+      expect((await state(p)).hidden).toBeUndefined();
+      await aligned(p);
+    }
+    expect((await state(p)).columns).toEqual({ author: 180, date: 120, hash: 90 });
+  });
+
+  test('the hidden set survives a reload', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1400, height: 400 });
+    await setup(p);
+    await load(p);
+    await toggle(p, 'graph');
+    await toggle(p, 'date');
+    expect((await state(p)).hidden).toEqual(['graph', 'date']);
+    await p.reload();
+    await load(p);
+    for (const col of ['graph', 'date']) {
+      await expect(p.locator(`.row .${col}`).first()).toBeHidden();
+      await expect(p.locator(`.head-${col}`)).toBeHidden();
+    }
+    for (const col of ['author', 'hash']) await expect(p.locator(`.row .${col}`).first()).toBeVisible();
+    await p.locator('.column-chooser .dropdown-button').click();
+    expect(await boxes(p)).toEqual([['graph', false], ['author', true], ['date', false], ['hash', true]]);
+    await aligned(p);
+  });
+
+  test('with Author hidden by choice, narrowing hides Date; widening brings Date back but not Author', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1400, height: 300 });
+    await setup(p, { hidden: ['author'] });
+    await load(p);
+    await expect(p.locator('.row:first-child .date')).toBeVisible();
+    let hidAt: number | undefined;
+    for (let w = 1400; w >= 400 && !hidAt; w -= 40) {
+      await p.setViewportSize({ width: w, height: 300 });
+      await settled(p);
+      await expect(p.locator('.row:first-child .author')).toBeHidden();
+      if (await p.locator('.row:first-child .date').isHidden()) hidAt = w;
+    }
+    expect(hidAt).toBeDefined();
+    await expect(p.locator('.head-date')).toBeHidden();
+    await expect(p.locator('.row:first-child .hash')).toBeVisible();
+    await aligned(p);
+    await p.setViewportSize({ width: 1400, height: 300 });
+    await settled(p);
+    await expect(p.locator('.row:first-child .date')).toBeVisible();
+    await expect(p.locator('.row:first-child .author')).toBeHidden();
+    await expect(p.locator('.head-author')).toBeHidden();
+    await aligned(p);
+  });
+
+  test('screenshot: menu open, Hash hidden', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1000, height: 400 });
+    await setup(p);
+    await load(p);
+    await toggle(p, 'hash');
+    await expect(p.locator('.column-chooser .popover')).toBeVisible();
+    // The menu sits inside the window, under its button.
+    const pop = (await p.locator('.column-chooser .popover').boundingBox())!;
+    expect(pop.x).toBeGreaterThanOrEqual(0);
+    await p.screenshot({ path: 'test-results/screenshots/005-column-chooser.png' });
+  });
+});

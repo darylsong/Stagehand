@@ -15,8 +15,8 @@ export type Message =
   | { type: 'error'; kind: ErrorKind; message: string };
 
 /** Splitter positions in px and the filter, kept in the webview state (VS Code restores it when the view reloads). */
-type Column = 'author' | 'date' | 'hash';
-interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Column, number>>; filter?: LogFilter }
+type Column = 'graph' | 'author' | 'date' | 'hash';
+interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Exclude<Column, 'graph'>, number>>; hidden?: Column[]; filter?: LogFilter }
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void; getState?(): Layout | undefined; setState?(s: Layout): void };
 // Standalone (browser/Playwright) there is no VS Code API; tests post messages directly.
 const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : undefined;
@@ -305,9 +305,10 @@ function setFilter(key: 'branches' | 'authors', values: string[]): void {
 
 /**
  * A toolbar dropdown: a button (`label()`), a ✕ that clears it, and a popover with a narrow-as-you-type box above
- * checkboxes for `items()`. Ticking calls `set` with the ticked values in item order. Shared by the Branch and User filters.
+ * checkboxes for `items()`. Ticking calls `set` with the ticked values in item order. Shared by the Branch and User filters
+ * and the Columns menu (`plain`: no narrow box, no ✕).
  */
-function dropdown(cls: string, label: () => string, items: () => { value: string; text: string }[], ticked: () => string[], set: (values: string[]) => void): HTMLElement {
+function dropdown(cls: string, label: () => string, items: () => { value: string; text: string }[], ticked: () => string[], set: (values: string[]) => void, plain = false): HTMLElement {
   const el = document.createElement('span');
   el.className = `dropdown ${cls}`;
   const button = Object.assign(document.createElement('button'), { className: 'dropdown-button' });
@@ -316,6 +317,7 @@ function dropdown(cls: string, label: () => string, items: () => { value: string
   const pop = Object.assign(document.createElement('div'), { className: 'popover', hidden: true });
   const narrow = Object.assign(document.createElement('input'), { type: 'text', className: 'popover-filter', placeholder: 'Filter', spellcheck: false });
   const list = Object.assign(document.createElement('div'), { className: 'popover-list' });
+  narrow.hidden = plain;
   pop.append(narrow, list);
   const renderList = () => {
     const q = narrow.value.trim().toLowerCase();
@@ -335,7 +337,7 @@ function dropdown(cls: string, label: () => string, items: () => { value: string
   };
   const update = () => {
     button.textContent = label();
-    clear.hidden = !ticked().length;
+    clear.hidden = plain || !ticked().length;
     if (!pop.hidden) renderList();
   };
   button.addEventListener('click', () => {
@@ -343,7 +345,7 @@ function dropdown(cls: string, label: () => string, items: () => { value: string
     if (pop.hidden) return;
     narrow.value = '';
     renderList();
-    narrow.focus();
+    (plain ? list.querySelector('input') : narrow)?.focus();
   });
   clear.addEventListener('click', () => set([]));
   narrow.addEventListener('input', renderList);
@@ -374,6 +376,27 @@ function userDropdown(): HTMLElement {
     return a.length === 0 ? 'User' : a.length === 1 ? `User: ${a[0] === authors.me ? 'me' : a[0]}` : `User: ${a.length} selected`;
   }, () => [...(authors.me ? [{ value: authors.me, text: 'me' }] : []), ...authors.authors.map((a) => ({ value: a, text: a }))],
   ticked, (values) => setFilter('authors', values));
+}
+
+const COLUMNS = [['graph', 'Graph'], ['author', 'Author'], ['date', 'Date'], ['hash', 'Hash']] as const;
+
+/** Hides the columns the user unticked (`off-<col>` on `.main`), then refits the rest. */
+function applyColumns(main: HTMLElement): void {
+  for (const [col] of COLUMNS) main.classList.toggle(`off-${col}`, !!layout.hidden?.includes(col));
+  const list = main.querySelector<HTMLElement>('.commits');
+  if (list) fitColumns(list);
+}
+
+/** The toolbar's Columns menu: a checkbox per optional column; Subject always shows. */
+function columnChooser(): HTMLElement {
+  return dropdown('column-chooser', () => 'Columns', () => COLUMNS.map(([value, text]) => ({ value, text })),
+    () => COLUMNS.map(([c]) => c).filter((c) => !layout.hidden?.includes(c)), (shown) => {
+      const hidden = COLUMNS.map(([c]) => c).filter((c) => !shown.includes(c));
+      layout.hidden = hidden.length ? hidden : undefined;
+      save();
+      applyColumns(document.querySelector<HTMLElement>('.main')!);
+      updateDropdowns();
+    }, true);
 }
 
 /** Clears every filter and reloads. */
@@ -765,14 +788,17 @@ function renderNotice(root: HTMLElement): void {
 const COLUMN_MIN = 40; // px
 export const SUBJECT_MIN = 200; // px, the subject column (subject + labels)
 
-/** Hides author, then date, while the subject would be narrower than SUBJECT_MIN; keeps the header clear of the list's scrollbar. */
+/** Hides author, then date (of those the user left ticked), while the subject would be narrower than SUBJECT_MIN; keeps the header clear of the list's scrollbar. */
 function fitColumns(list: HTMLElement): void {
   const main = list.parentElement!;
   const header = main.querySelector<HTMLElement>('.list-header')!;
   header.style.paddingRight = `${16 + list.offsetWidth - list.clientWidth}px`;
   const subject = header.querySelector<HTMLElement>('.head-subject')!;
   main.classList.remove('hide-author', 'hide-date');
-  for (const cls of ['hide-author', 'hide-date']) if (subject.getBoundingClientRect().width < SUBJECT_MIN) main.classList.add(cls);
+  for (const col of ['author', 'date'] as const) {
+    if (layout.hidden?.includes(col)) continue; // already hidden by choice: narrowing hides the next ticked one
+    if (subject.getBoundingClientRect().width < SUBJECT_MIN) main.classList.add(`hide-${col}`);
+  }
 }
 
 /** The header above the list: Subject, then Author, Date and Hash, each with a draggable left border (double-click resets). */
@@ -781,7 +807,7 @@ function listHeader(main: HTMLElement, list: HTMLElement): HTMLElement {
   header.className = 'list-header';
   const subject = cell('head-subject', 'Subject');
   header.append(cell('head-graph', ''), subject);
-  const apply = (col: Column) => {
+  const apply = (col: Exclude<Column, 'graph'>) => {
     const w = layout.columns?.[col];
     if (w) main.style.setProperty(`--col-${col}`, `${w}px`);
     else main.style.removeProperty(`--col-${col}`);
@@ -880,12 +906,13 @@ function build(root: HTMLElement): HTMLElement {
   button.textContent = '↻ Refresh';
   button.title = 'Reload the history';
   button.addEventListener('click', refresh);
-  toolbar.append(searchBox(), branchDropdown(), userDropdown(), button);
+  toolbar.append(searchBox(), branchDropdown(), userDropdown(), button, columnChooser());
   const main = document.createElement('div');
   main.className = noGraph() ? 'main no-graph' : 'main';
   const notice = document.createElement('div');
   notice.className = 'notice';
   main.append(toolbar, notice, listHeader(main, list), list);
+  applyColumns(main);
   new ResizeObserver(() => fitColumns(list)).observe(list);
   root.replaceChildren(main, splitter('vertical', (e) => {
     layout.paneWidth = Math.max(150, Math.round(root.getBoundingClientRect().right - e.clientX));

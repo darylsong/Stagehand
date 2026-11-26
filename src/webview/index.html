@@ -14,7 +14,8 @@
     .search:focus { outline: 1px solid var(--vscode-focusBorder, #0090f1); outline-offset: -1px; }
     .no-graph :is(.graph, .head-graph) { display: none; }
     .dropdown { position: relative; display: flex; align-items: center; margin-left: 6px; }
-    .dropdown:last-of-type { margin-right: auto; }
+    .refresh { margin-left: auto; }
+    .column-chooser .popover { left: auto; right: 0; min-width: 0; }
     .dropdown-button, .dropdown-clear { font: inherit; color: var(--vscode-foreground, #333); background: none; border: none; padding: 1px 4px; cursor: pointer; white-space: nowrap; }
     .dropdown-button::after { content: ' ▾'; opacity: 0.7; }
     .dropdown-button:hover, .dropdown-clear:hover { background: var(--vscode-toolbar-hoverBackground, #e0e0e0); }
@@ -52,6 +53,8 @@
     .date, .head-date { width: var(--col-date, 140px); }
     .hash, .head-hash { width: var(--col-hash, 8ch); font-family: var(--vscode-editor-font-family, monospace); }
     .hide-author :is(.author, .head-author), .hide-date :is(.date, .head-date) { display: none; }
+    /* Unticked in the Columns menu (main.ts). */
+    .off-graph :is(.graph, .head-graph), .off-author :is(.author, .head-author), .off-date :is(.date, .head-date), .off-hash :is(.hash, .head-hash) { display: none; }
     /* Same padding and gap as .row so the header cells line up; the right padding also covers the list's scrollbar (main.ts). */
     .list-header { flex: none; display: flex; gap: 12px; padding: 0 16px 0 8px; line-height: 22px; white-space: nowrap; user-select: none; color: var(--vscode-descriptionForeground, #717171); border-bottom: 1px solid var(--vscode-panel-border, #ccc); }
     .head-graph { flex: none; margin-right: -4px; }
