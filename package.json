@@ -59,6 +59,10 @@
         "title": "Stagehand: Load Commits"
       },
       {
+        "command": "stagehand.history.refs",
+        "title": "Stagehand: List Branches"
+      },
+      {
         "command": "stagehand.history.commitDetails",
         "title": "Stagehand: Commit Details"
       },

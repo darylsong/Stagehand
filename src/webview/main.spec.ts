@@ -1684,3 +1684,113 @@ test.describe('text search', () => {
     await p.screenshot({ path: 'test-results/screenshots/002-text-search.png' });
   });
 });
+
+test.describe('branch filter', () => {
+  type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string; branches?: string[] } };
+  const refs = ['HEAD', 'refs/heads/feature', 'refs/heads/main', 'refs/remotes/origin/main', 'refs/remotes/origin/release'];
+  const setup = async (p: import('@playwright/test').Page, state?: unknown) => {
+    await p.addInitScript((s) => {
+      // Fake VS Code: records posts; the webview state survives the reload like VS Code's does.
+      if (s && !sessionStorage.getItem('state')) sessionStorage.setItem('state', JSON.stringify(s));
+      const w = window as unknown as { posted: unknown[]; acquireVsCodeApi: unknown };
+      w.posted = [];
+      w.acquireVsCodeApi = () => ({
+        postMessage: (m: unknown) => w.posted.push(m),
+        getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? undefined,
+        setState: (st: unknown) => sessionStorage.setItem('state', JSON.stringify(st)),
+      });
+    }, state);
+    await p.goto(page);
+  };
+  const loads = (p: import('@playwright/test').Page) =>
+    p.evaluate(() => (window as unknown as { posted: { type: string }[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
+  const send = (p: import('@playwright/test').Page, msg: unknown) => p.evaluate((m) => window.postMessage(m, '*'), msg);
+  const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
+  const reply = (p: import('@playwright/test').Page, seq: number) => send(p, { type: 'commits', skip: 0, limit: 1000, seq, commits: linear });
+
+  test('lists refs, narrows as you type, ticks branches into the filter, labels the button and ✕ clears it', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1000, height: 500 });
+    await setup(p);
+    await reply(p, 1);
+    await send(p, { type: 'refs', refs });
+    const button = p.locator('.branch-filter .dropdown-button');
+    const clear = p.locator('.branch-filter .dropdown-clear');
+    await expect(button).toHaveText('Branch');
+    await expect(clear).toBeHidden();
+    // After the search box.
+    expect((await button.boundingBox())!.x).toBeGreaterThan((await p.locator('.search').boundingBox())!.x);
+
+    await button.click();
+    const items = p.locator('.branch-filter .popover-item');
+    await expect(items).toHaveText(['HEAD', 'feature', 'main', 'origin/main', 'origin/release']);
+    await expect(p.locator('.branch-filter .popover-filter')).toBeFocused();
+    await p.locator('.branch-filter .popover-filter').fill('MAI');
+    await expect(items).toHaveText(['main', 'origin/main']);
+
+    await items.filter({ hasText: /^main$/ }).locator('input').check();
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { branches: ['refs/heads/main'] } });
+    await expect(button).toHaveText('Branch: main');
+    await expect(clear).toBeVisible();
+    await reply(p, 2);
+    await expect(p.locator('.graph').first()).toBeVisible(); // a branch filter keeps the graph
+
+    await p.locator('.branch-filter .popover-filter').fill('');
+    await items.filter({ hasText: 'origin/release' }).locator('input').check();
+    expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/heads/main', 'refs/remotes/origin/release'] });
+    await expect(button).toHaveText('Branch: 2 selected');
+    await expect(p.locator('.branch-filter .popover-item input:checked')).toHaveCount(2);
+    await reply(p, 3);
+    await expect(p.locator('.graph').first()).toBeVisible();
+    await p.screenshot({ path: 'test-results/screenshots/003-branch-filter.png' });
+
+    // Unticking one leaves the other.
+    await items.filter({ hasText: /^main$/ }).locator('input').uncheck();
+    expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/remotes/origin/release'] });
+    await expect(button).toHaveText('Branch: origin/release');
+
+    // Clicking elsewhere closes the popover; ✕ clears the filter.
+    await p.locator('.row').nth(15).click();
+    await expect(p.locator('.branch-filter .popover')).toBeHidden();
+    await clear.click();
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 5 });
+    await expect(button).toHaveText('Branch');
+    await expect(clear).toBeHidden();
+  });
+
+  test('combines with text search in one filter; Clear filters resets the button', async ({ page: p }) => {
+    await setup(p);
+    await reply(p, 1);
+    await send(p, { type: 'refs', refs });
+    await p.locator('.branch-filter .dropdown-button').click();
+    await p.locator('.branch-filter .popover-item input').nth(1).check();
+    await p.locator('input.search').fill('Fix');
+    await p.locator('input.search').press('Enter');
+    expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/heads/feature'], text: 'Fix' });
+    await send(p, { type: 'commits', skip: 0, limit: 1000, seq: 3, commits: [] });
+    await p.locator('.clear-filters').click();
+    expect((await loads(p)).at(-1)!.filter).toBeUndefined();
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch');
+  });
+
+  test('a saved branch that no longer exists is dropped when refs arrive, keeping the rest', async ({ page: p }) => {
+    await setup(p, { filter: { branches: ['refs/heads/gone', 'refs/heads/main'] } });
+    expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { branches: ['refs/heads/gone', 'refs/heads/main'] } }]);
+    await reply(p, 1);
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: 2 selected');
+    await send(p, { type: 'refs', refs });
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: main');
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { branches: ['refs/heads/main'] } });
+    await reply(p, 2);
+    await expect(p.locator('.row')).toHaveCount(25);
+    await expect(p.locator('.message')).toHaveCount(0); // no error state
+    // Saved: a reload starts with just main.
+    await p.reload();
+    expect((await loads(p))[0]!.filter).toEqual({ branches: ['refs/heads/main'] });
+
+    // All saved branches gone: the filter is off.
+    await reply(p, 1);
+    await send(p, { type: 'refs', refs: ['HEAD'] });
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch');
+    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
+  });
+});

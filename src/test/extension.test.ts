@@ -122,7 +122,8 @@ suite('webview message handling', () => {
   test('loadCommits replies with the workspace repo commits', async () => {
     const replies: unknown[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r));
-    assert.strictEqual(replies.length, 1);
+    assert.strictEqual(replies.length, 2);
+    assert.deepStrictEqual(replies[1], { type: 'refs', refs: ['HEAD', 'refs/heads/integration-branch'] }); // a first page also sends the refs
     const reply = replies[0] as { type: string; skip: number; limit: number; commits: Commit[] };
     assert.strictEqual(reply.type, 'commits');
     assert.strictEqual(reply.skip, 0);
@@ -186,7 +187,30 @@ suite('webview message handling', () => {
   test('in the integration repo, loadCommits through the real command reports no error', async () => {
     const replies: { type: string }[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r as { type: string }));
-    assert.deepStrictEqual(replies.map((r) => r.type), ['commits']);
+    assert.deepStrictEqual(replies.map((r) => r.type), ['commits', 'refs']);
+  });
+
+  test('stagehand.history.refs lists the branches; loadCommits with a branch filter returns exactly git rev-list <branch>', async () => {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repoDir() }).toString().trim();
+    const tree = git('rev-parse', 'HEAD^{tree}');
+    const side = git('commit-tree', tree, '-p', 'HEAD~1', '-m', 'side only');
+    git('update-ref', 'refs/heads/integration-side', side);
+    git('update-ref', 'refs/remotes/origin/integration-side', side);
+    try {
+      const refs = await vscode.commands.executeCommand<string[]>('stagehand.history.refs');
+      assert.deepStrictEqual(refs, ['HEAD', 'refs/heads/integration-branch', 'refs/heads/integration-side', 'refs/remotes/origin/integration-side']);
+      for (const branch of ['integration-branch', 'integration-side']) {
+        const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { branches: [`refs/heads/${branch}`] } });
+        assert.deepStrictEqual(got.map((c) => c.hash), git('rev-list', '--topo-order', branch).split('\n'), branch);
+      }
+      // Through the webview's message: the filter reaches the command.
+      const replies: { type: string; commits?: Commit[] }[] = [];
+      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, filter: { branches: ['refs/heads/integration-side'] } }, (r) => replies.push(r as { type: string }));
+      assert.deepStrictEqual(replies[0]!.commits!.map((c) => c.hash), git('rev-list', '--topo-order', 'integration-side').split('\n'));
+    } finally {
+      git('update-ref', '-d', 'refs/heads/integration-side');
+      git('update-ref', '-d', 'refs/remotes/origin/integration-side');
+    }
   });
 
   test('an error kind thrown by a command survives executeCommand and reaches the webview', async () => {

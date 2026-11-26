@@ -10,6 +10,7 @@ export type Message =
   | { type: 'details'; details: CommitDetails }
   | { type: 'branches'; hash: string; branches: string[] }
   | { type: 'changedFiles'; hash: string | string[]; files: ChangedFile[]; gap?: number; error?: string }
+  | { type: 'refs'; refs: string[] } // full ref names: HEAD, local, then remote branches
   | { type: 'error'; kind: ErrorKind; message: string };
 
 /** Splitter positions in px and the filter, kept in the webview state (VS Code restores it when the view reloads). */
@@ -132,6 +133,7 @@ let editing: string | undefined; // the commit whose message dialog waits for it
 let renamed: { from: string; to: string } | undefined; // an edited commit's new hash, for the next first page to select
 let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
 let seq = 0; // the latest loadCommits request; replies to older ones are dropped
+let refs: string[] = []; // the Branch dropdown's choices, from the last refs reply
 
 const isHead = (c: Commit) => c.refs.some((r) => r === 'HEAD' || r.startsWith('HEAD -> '));
 
@@ -260,7 +262,8 @@ function setText(value: string): void {
 /** Saves the filter and reloads from the first page; the reply keeps the selected commits still listed. */
 function applyFilter(): void {
   save();
-  document.querySelector('.main')?.classList.toggle('no-graph', !!layout.filter?.text); // a text-filtered list's commits aren't connected
+  document.querySelector('.main')?.classList.toggle('no-graph', !!layout.filter?.text); // a text-filtered list's commits aren't connected; a branch filter keeps the graph
+  updateDropdowns();
   load(0, PAGE);
 }
 
@@ -285,6 +288,79 @@ function searchBox(): HTMLInputElement {
     if (e.key === 'Enter' || e.key === 'Escape') now();
   });
   return box;
+}
+
+/** A ref's name as shown: `HEAD`, `main`, `origin/main`. */
+const shortRef = (ref: string) => ref.replace(/^refs\/(heads|remotes)\//, '');
+
+/** Sets one filter field (an empty list clears it), saves and reloads. */
+function setFilter(key: 'branches', values: string[]): void {
+  layout.filter = { ...layout.filter, [key]: values.length ? values : undefined };
+  applyFilter();
+}
+
+/**
+ * A toolbar dropdown: a button (`label()`), a ✕ that clears it, and a popover with a narrow-as-you-type box above
+ * checkboxes for `items()`. Ticking calls `set` with the ticked values in item order. Shared by the Branch and User filters.
+ */
+function dropdown(cls: string, label: () => string, items: () => { value: string; text: string }[], ticked: () => string[], set: (values: string[]) => void): HTMLElement {
+  const el = document.createElement('span');
+  el.className = `dropdown ${cls}`;
+  const button = Object.assign(document.createElement('button'), { className: 'dropdown-button' });
+  button.setAttribute('aria-haspopup', 'true');
+  const clear = Object.assign(document.createElement('button'), { className: 'dropdown-clear', textContent: '✕', title: 'Clear' });
+  const pop = Object.assign(document.createElement('div'), { className: 'popover', hidden: true });
+  const narrow = Object.assign(document.createElement('input'), { type: 'text', className: 'popover-filter', placeholder: 'Filter', spellcheck: false });
+  const list = Object.assign(document.createElement('div'), { className: 'popover-list' });
+  pop.append(narrow, list);
+  const renderList = () => {
+    const q = narrow.value.trim().toLowerCase();
+    const on = new Set(ticked());
+    list.replaceChildren(...items().filter((i) => i.text.toLowerCase().includes(q)).map((i) => {
+      const box = Object.assign(document.createElement('input'), { type: 'checkbox', value: i.value, checked: on.has(i.value) });
+      box.addEventListener('change', () => {
+        const now = new Set(ticked());
+        if (box.checked) now.add(box.value);
+        else now.delete(box.value);
+        set(items().map((x) => x.value).filter((v) => now.has(v)));
+      });
+      const row = Object.assign(document.createElement('label'), { className: 'popover-item', title: i.value });
+      row.append(box, i.text);
+      return row;
+    }));
+  };
+  const update = () => {
+    button.textContent = label();
+    clear.hidden = !ticked().length;
+    if (!pop.hidden) renderList();
+  };
+  button.addEventListener('click', () => {
+    pop.hidden = !pop.hidden;
+    if (pop.hidden) return;
+    narrow.value = '';
+    renderList();
+    narrow.focus();
+  });
+  clear.addEventListener('click', () => set([]));
+  narrow.addEventListener('input', renderList);
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') pop.hidden = true;
+  });
+  el.addEventListener('update', update);
+  el.append(button, clear, pop);
+  update();
+  return el;
+}
+
+/** Relabels the toolbar dropdowns (after the filter or their choices change). */
+const updateDropdowns = () => document.querySelectorAll('.dropdown').forEach((d) => d.dispatchEvent(new Event('update')));
+
+function branchDropdown(): HTMLElement {
+  const ticked = () => layout.filter?.branches ?? [];
+  return dropdown('branch-filter', () => {
+    const b = ticked();
+    return b.length === 0 ? 'Branch' : b.length === 1 ? `Branch: ${shortRef(b[0]!)}` : `Branch: ${b.length} selected`;
+  }, () => refs.map((r) => ({ value: r, text: shortRef(r) })), ticked, (values) => setFilter('branches', values));
 }
 
 /** Clears every filter and reloads. */
@@ -590,6 +666,15 @@ export function render(root: HTMLElement, msg: Message): void {
     refresh();
     return;
   }
+  if (msg.type === 'refs') {
+    refs = msg.refs;
+    // A saved branch that no longer exists is dropped silently.
+    const branches = layout.filter?.branches;
+    const kept = branches?.filter((b) => refs.includes(b));
+    if (branches && kept!.length < branches.length) setFilter('branches', kept!);
+    else updateDropdowns();
+    return;
+  }
   if (msg.seq !== undefined && msg.seq < seq) return; // a reply to a request since replaced (e.g. an older search)
   loading = false;
   done = msg.commits.length < (msg.limit ?? PAGE);
@@ -773,7 +858,7 @@ function build(root: HTMLElement): HTMLElement {
   button.textContent = '↻ Refresh';
   button.title = 'Reload the history';
   button.addEventListener('click', refresh);
-  toolbar.append(searchBox(), button);
+  toolbar.append(searchBox(), branchDropdown(), button);
   const main = document.createElement('div');
   main.className = layout.filter?.text ? 'main no-graph' : 'main';
   const notice = document.createElement('div');
@@ -811,6 +896,10 @@ if (app) {
   window.addEventListener('message', (e: MessageEvent<Message>) => render(app, e.data));
   window.addEventListener('mousedown', (e) => {
     if (!(e.target as HTMLElement).closest('.menu')) hideMenu();
+    const open = (e.target as HTMLElement).closest('.dropdown');
+    document.querySelectorAll<HTMLElement>('.popover').forEach((p) => {
+      if (p.parentElement !== open) p.hidden = true;
+    });
   });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') hideMenu();
