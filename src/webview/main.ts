@@ -13,7 +13,8 @@ export type Message =
   | { type: 'error'; kind: ErrorKind; message: string };
 
 /** Splitter positions in px, kept in the webview state (VS Code restores it when the view reloads). */
-interface Layout { paneWidth?: number; filesHeight?: number }
+type Column = 'author' | 'date' | 'hash';
+interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Column, number>> }
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void; getState?(): Layout | undefined; setState?(s: Layout): void };
 // Standalone (browser/Playwright) there is no VS Code API; tests post messages directly.
 const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : undefined;
@@ -266,6 +267,13 @@ function renderRows(list: HTMLElement): void {
     els.push(row);
   }
   rows.replaceChildren(...els);
+  // The header's graph gap matches the top row's graph, so Subject starts where its subject does.
+  const graphWidth = `${(graphRows[Math.floor(list.scrollTop / ROW_HEIGHT)]?.width ?? 0) * LANE}px`;
+  const headGraph = list.parentElement?.querySelector<HTMLElement>('.head-graph');
+  if (headGraph && headGraph.style.width !== graphWidth) {
+    headGraph.style.width = graphWidth;
+    fitColumns(list);
+  }
   if (!loading && !done && last >= commits.length - PREFETCH) loadMore();
 }
 
@@ -587,6 +595,56 @@ function renderNotice(root: HTMLElement): void {
   el.append(banner);
 }
 
+const COLUMN_MIN = 40; // px
+export const SUBJECT_MIN = 200; // px, the subject column (subject + labels)
+
+/** Hides author, then date, while the subject would be narrower than SUBJECT_MIN; keeps the header clear of the list's scrollbar. */
+function fitColumns(list: HTMLElement): void {
+  const main = list.parentElement!;
+  const header = main.querySelector<HTMLElement>('.list-header')!;
+  header.style.paddingRight = `${16 + list.offsetWidth - list.clientWidth}px`;
+  const subject = header.querySelector<HTMLElement>('.head-subject')!;
+  main.classList.remove('hide-author', 'hide-date');
+  for (const cls of ['hide-author', 'hide-date']) if (subject.getBoundingClientRect().width < SUBJECT_MIN) main.classList.add(cls);
+}
+
+/** The header above the list: Subject, then Author, Date and Hash, each with a draggable left border (double-click resets). */
+function listHeader(main: HTMLElement, list: HTMLElement, layout: Layout, save: () => void): HTMLElement {
+  const header = document.createElement('div');
+  header.className = 'list-header';
+  const subject = cell('head-subject', 'Subject');
+  header.append(cell('head-graph', ''), subject);
+  const apply = (col: Column) => {
+    const w = layout.columns?.[col];
+    if (w) main.style.setProperty(`--col-${col}`, `${w}px`);
+    else main.style.removeProperty(`--col-${col}`);
+  };
+  for (const [col, label] of [['author', 'Author'], ['date', 'Date'], ['hash', 'Hash']] as const) {
+    const head = document.createElement('div');
+    head.className = `head-${col}`;
+    const border = splitter('vertical', (e) => {
+      // The border sits mid-gap, 6px left of the column. Right of the column is fixed, so the subject gives or takes what the column does; it keeps SUBJECT_MIN.
+      const box = head.getBoundingClientRect();
+      const max = box.width + subject.getBoundingClientRect().width - SUBJECT_MIN;
+      (layout.columns ??= {})[col] = Math.round(Math.max(COLUMN_MIN, Math.min(max, box.right - e.clientX - 6)));
+      apply(col);
+      fitColumns(list);
+    }, save);
+    border.className = 'col-border';
+    border.title = 'Drag to resize; double-click to reset';
+    border.addEventListener('dblclick', () => {
+      delete layout.columns?.[col];
+      apply(col);
+      fitColumns(list);
+      save();
+    });
+    head.append(cell('head-label', label), border);
+    header.append(head);
+    apply(col);
+  }
+  return header;
+}
+
 /** Builds the list, the refresh button and the details pane. */
 function build(root: HTMLElement): HTMLElement {
   const list = document.createElement('div');
@@ -662,7 +720,8 @@ function build(root: HTMLElement): HTMLElement {
   main.className = 'main';
   const notice = document.createElement('div');
   notice.className = 'notice';
-  main.append(toolbar, notice, list);
+  main.append(toolbar, notice, listHeader(main, list, layout, save), list);
+  new ResizeObserver(() => fitColumns(list)).observe(list);
   root.replaceChildren(main, splitter('vertical', (e) => {
     layout.paneWidth = Math.max(150, Math.round(root.getBoundingClientRect().right - e.clientX));
     pane.style.width = `${layout.paneWidth}px`;

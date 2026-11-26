@@ -15,6 +15,9 @@ const commits: Commit[] = Array.from({ length: 25 }, (_, i) => ({
   refs: [],
 }));
 
+/** Waits two frames, so ResizeObserver callbacks (the column hiding) have run. */
+const settled = (p: import('@playwright/test').Page) => p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
 test('renders a page of commits', async ({ page: p }) => {
   await p.goto(page);
   await p.evaluate((c) => window.postMessage({ type: 'commits', skip: 0, commits: c }, '*'), commits);
@@ -110,6 +113,7 @@ test('narrow widths: columns line up, labels never cover the subject, author hid
   const visible = (sel: string) => p.locator(`.row ${sel}`).first().isVisible();
   for (const width of [1200, 800, 600, 420]) {
     await p.setViewportSize({ width, height: 300 });
+    await settled(p);
     for (const sel of ['.author', '.date', '.hash']) {
       if (!(await visible(sel))) continue;
       expect(new Set(await lefts(sel)).size, `${sel} at ${width}px`).toBe(1);
@@ -131,6 +135,7 @@ test('narrow widths: columns line up, labels never cover the subject, author hid
   // The list is 60% of the page (the pane takes 40%).
   for (const [width, author, date] of [[1200, true, true], [900, false, true], [700, false, false]] as const) {
     await p.setViewportSize({ width, height: 300 });
+    await settled(p);
     const listWidth = await p.locator('.commits').evaluate((e) => e.clientWidth);
     expect([await visible('.author'), await visible('.date')], `list ${listWidth}px`).toEqual([author, date]);
   }
@@ -1300,6 +1305,122 @@ test('Undo Commit… is enabled only on a non-merge, non-root HEAD row and posts
   await send({ type: 'commits', skip: 0, commits: chain.map((c, k) => (k === 24 ? { ...c, refs: ['HEAD'] } : c)) });
   expect(await undoOn(24)).toBe(false);
   expect(await posted()).toHaveLength(1);
+});
+
+test.describe('resizable columns', () => {
+  const stubState = (p: import('@playwright/test').Page) => p.addInitScript(() => {
+    // Fake VS Code webview state: survives the reload like VS Code's does.
+    (window as unknown as { acquireVsCodeApi: unknown }).acquireVsCodeApi = () => ({
+      postMessage: () => {},
+      getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? undefined,
+      setState: (s: unknown) => sessionStorage.setItem('state', JSON.stringify(s)),
+    });
+  });
+  const load = async (p: import('@playwright/test').Page) => {
+    await p.evaluate((c) => window.postMessage({ type: 'commits', skip: 0, commits: c }, '*'), commits);
+    await expect(p.locator('.row').first()).toBeVisible();
+  };
+  const width = (p: import('@playwright/test').Page, sel: string) => p.locator(sel).evaluate((e) => e.getBoundingClientRect().width);
+  const cols = { author: '.author', date: '.date', hash: '.hash', subject: '.title' };
+  /** Widths of a column on the first and last rendered rows. */
+  const rowWidths = (p: import('@playwright/test').Page, sel: string) => Promise.all([
+    width(p, `.row:first-child ${sel}`), width(p, `.row:last-child ${sel}`)]);
+  const drag = async (p: import('@playwright/test').Page, col: string, dx: number) => {
+    const b = (await p.locator(`.head-${col} .col-border`).boundingBox())!;
+    const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+    await p.mouse.move(x, y);
+    await p.mouse.down();
+    await p.mouse.move(x + dx / 2, y);
+    await p.mouse.move(x + dx, y);
+    await p.mouse.up();
+  };
+
+  test('a header row labels the columns, aligned with the first row', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1400, height: 400 });
+    await p.goto(page);
+    await load(p);
+    await expect(p.locator('.list-header')).toHaveText('SubjectAuthorDateHash');
+    for (const [head, sel] of [['subject', '.subject'], ['author', '.author'], ['date', '.date'], ['hash', '.hash']]) {
+      const h = (await p.locator(`.head-${head}`).boundingBox())!;
+      const r = (await p.locator(`.row:first-child ${sel}`).boundingBox())!;
+      expect(Math.abs(h.x - r.x), head).toBeLessThanOrEqual(1);
+    }
+  });
+
+  test('dragging a border resizes that column on every row; the subject takes the rest; min widths; double-click resets; widths survive a reload', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1400, height: 400 });
+    await stubState(p);
+    await p.goto(page);
+    await load(p);
+    for (const col of ['author', 'date', 'hash'] as const) {
+      const [before, subject] = [await rowWidths(p, cols[col]), await rowWidths(p, cols.subject)];
+      await drag(p, col, -60);
+      const [after, subjectAfter] = [await rowWidths(p, cols[col]), await rowWidths(p, cols.subject)];
+      for (const k of [0, 1]) {
+        expect(after[k]! - before[k]!, col).toBeCloseTo(60, 0);
+        expect(subject[k]! - subjectAfter[k]!, col).toBeCloseTo(60, 0);
+      }
+      expect(Math.abs((await width(p, `.head-${col}`)) - after[0]!)).toBeLessThanOrEqual(1);
+    }
+    await p.screenshot({ path: 'test-results/screenshots/001-column-resize.png' });
+    const dragged = { author: await width(p, '.row:first-child .author'), date: await width(p, '.row:first-child .date'), hash: await width(p, '.row:first-child .hash') };
+    expect(await p.evaluate(() => JSON.parse(sessionStorage.getItem('state')!).columns)).toEqual(dragged);
+
+    // Reload: the dragged widths come back.
+    await p.reload();
+    await load(p);
+    for (const col of ['author', 'date', 'hash'] as const) expect(await width(p, `.row:first-child .${col}`)).toBe(dragged[col]);
+
+    // Far right: the column stops at 40px. Far left: the subject stops at its minimum.
+    await drag(p, 'date', 600);
+    expect(await rowWidths(p, '.date')).toEqual([40, 40]);
+    await drag(p, 'author', -1000);
+    for (const w of [...await rowWidths(p, cols.subject), await width(p, '.head-subject')]) expect(w).toBeCloseTo(200, 0); // stops at, not below, the minimum
+    await expect(p.locator('.row:first-child .author')).toBeVisible();
+
+    // Double-click resets to the default.
+    await p.locator('.head-author .col-border').dblclick();
+    expect(await rowWidths(p, '.author')).toEqual([140, 140]);
+    await p.locator('.head-date .col-border').dblclick();
+    expect(await rowWidths(p, '.date')).toEqual([140, 140]);
+    expect(await p.evaluate(() => JSON.parse(sessionStorage.getItem('state')!).columns)).toEqual({ hash: dragged.hash });
+  });
+
+  test('narrowing hides author, then date, by the current widths; hash and subject stay', async ({ page: p }) => {
+    await stubState(p);
+    const widths = Array.from({ length: 25 }, (_, i) => 1400 - i * 40);
+    /** The widest viewport at which each column is hidden. */
+    const hidesAt = async () => {
+      const at: Record<string, number> = {};
+      for (const w of widths) {
+        await p.setViewportSize({ width: w, height: 300 });
+        await settled(p);
+        await expect(p.locator('.row:first-child .subject')).toBeVisible();
+        await expect(p.locator('.row:first-child .hash')).toBeVisible();
+        await expect(p.locator('.head-hash')).toBeVisible();
+        for (const col of ['author', 'date']) {
+          const [row, head] = [await p.locator(`.row:first-child .${col}`).isVisible(), await p.locator(`.head-${col}`).isVisible()];
+          expect(head, `${col} header at ${w}px`).toBe(row);
+          if (!row) at[col] ??= w;
+          else expect(at[col], `${col} reappeared at ${w}px`).toBeUndefined();
+        }
+        if (at.date) expect(at.author).toBeDefined(); // author hides first
+      }
+      return at;
+    };
+    await p.setViewportSize({ width: 1400, height: 300 });
+    await p.goto(page);
+    await load(p);
+    const plain = await hidesAt();
+    expect(plain.author).toBeGreaterThan(plain.date!);
+
+    await p.setViewportSize({ width: 1400, height: 300 });
+    await settled(p);
+    await drag(p, 'author', -100);
+    expect(await width(p, '.row:first-child .author')).toBe(240);
+    const wide = await hidesAt();
+    expect(wide.author).toBeGreaterThan(plain.author!);
+  });
 });
 
 test('the vertical splitter is drawn above the horizontal one where their grab margins overlap', async ({ page: p }) => {
