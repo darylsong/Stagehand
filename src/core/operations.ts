@@ -30,9 +30,10 @@ interface Operation<K extends OperationId> {
   params: (keyof OperationArgs<K>)[];
   /** Prompts, runs the core call, and returns the reply; undefined when the user cancelled. A throw is a refusal. */
   run(dir: string, args: OperationArgs<K>, prompts: Prompts): Promise<ToWebview | undefined>;
-  /** Failures are thrown to the caller (a VS Code notification) instead of replying with a refusal. */
-  notify?: true;
 }
+
+/** A failure shown as a VS Code notification (the caller's catch), not as a refusal in the notice bar. */
+export class NotifyError extends Error {}
 
 // The webview reloads, keeping its filter and selection; the reply carries the new HEAD marker and banner state.
 const refresh: ToWebview = { type: 'refresh' };
@@ -47,10 +48,10 @@ const refName = (kind: RefKind) => async (dir: string, { hash }: { hash: string 
 export const operations: { [K in OperationId]: Operation<K> } = {
   checkout: {
     params: ['hash'],
-    notify: true, // as before: a failed checkout is a notification, not a refusal
     async run(dir, { hash }, prompts) {
       // The commit's branch (picking if several), or the commit itself, detached.
-      const target = await checkoutTarget(dir, hash);
+      // Every checkout failure is a notification, not a refusal.
+      const target = await checkoutTarget(dir, hash).catch((err: unknown) => { throw new NotifyError(errText(err)); });
       const branch = typeof target === 'string' ? undefined : target.length > 1 ? await prompts.pickBranch(target) : target[0];
       if (typeof target !== 'string' && !branch) return undefined;
       const to = branch ? { branch } : { detach: hash };
@@ -58,13 +59,13 @@ export const operations: { [K in OperationId]: Operation<K> } = {
         await checkout(dir, to);
         return refresh;
       } catch (err) {
-        if (!(err instanceof CheckoutRefused) || !err.localChanges) throw new Error(`Checkout failed: ${errText(err)}`);
+        if (!(err instanceof CheckoutRefused) || !err.localChanges) throw new NotifyError(`Checkout failed: ${errText(err)}`);
         if (!(await prompts.confirmStash(err.message))) return undefined; // nothing touched
       }
       try {
         if ((await smartCheckout(dir, to)) === 'kept in stash') prompts.warn(STASH_KEPT);
       } catch (err) {
-        throw new Error(`Checkout failed: ${errText(err)}`);
+        throw new NotifyError(`Checkout failed: ${errText(err)}`);
       }
       return refresh;
     },
@@ -110,7 +111,7 @@ export async function runOperation<K extends OperationId>(dir: string, id: K, ar
   try {
     return await op.run(dir, args, prompts);
   } catch (err) {
-    if (op.notify) throw err;
+    if (err instanceof NotifyError) throw err;
     return { type: 'refusal', message: errText(err) };
   }
 }

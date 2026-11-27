@@ -39,6 +39,7 @@ test('a snapshot renders the list, graph, labels and toolbar; a click shows the 
   await p.screenshot({ path: 'test-results/screenshots/011-history.png' });
   await p.screenshot({ path: 'test-results/screenshots/013-history.png' });
   await p.screenshot({ path: 'test-results/screenshots/014-history.png' });
+  await p.screenshot({ path: 'test-results/screenshots/015-history.png' });
 });
 
 test('inside VS Code it asks for the first page once on load', async ({ page: p }) => {

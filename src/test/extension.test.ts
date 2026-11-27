@@ -4,16 +4,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { ChangedFile, Commit, CommitDetails, Ref, ResetMode } from '../core/git';
-import { CHERRY_PICK_DIRTY, gitError, REVERT_DIRTY, STASH_KEPT } from '../core/git';
+import type { Commit, ResetMode } from '../core/git';
+import { CHERRY_PICK_DIRTY, listAuthors, listCommits, listRefs, REVERT_DIRTY, STASH_KEPT } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 import { handleMessage, historyView, repoDir, vscodePrompts, watchRepo, webviewHtml } from '../extension/extension';
-import { fakePrompts } from '../core/fakePrompts';
+import { fakePrompts } from '../core/fakePrompts.test-helper';
 import type { Prompts } from '../core/operations';
 
 // Workspace repo (.vscode-test.mjs): "init" adds file.txt ("old"), "modify" changes it to "new".
-const commitNamed = async (subject: string) =>
-  (await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { skip: 0, limit: 1000 })).find((c) => c.subject === subject)!;
+const commitNamed = async (subject: string) => (await listCommits(repoDir())).find((c) => c.subject === subject)!;
 
 suite('stagehand.showCurrentBranch', () => {
   test('returns the branch of the workspace repo', async () => {
@@ -26,38 +25,6 @@ suite('stagehand.showCurrentBranch', () => {
 suite('stagehand.history', () => {
   test('the view can be focused', async () => {
     await vscode.commands.executeCommand('stagehand.history.focus');
-  });
-
-  test('loadCommits returns the workspace commits newest first', async () => {
-    const commits = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { skip: 0, limit: 1000 });
-    assert.deepStrictEqual(commits.map((c) => c.subject), ['modify', 'init']);
-  });
-
-  test('commitDetails returns the init commit with its full message', async () => {
-    const init = await commitNamed('init');
-    const details = await vscode.commands.executeCommand<CommitDetails>('stagehand.history.commitDetails', init!.hash);
-    assert.strictEqual(details.subject, 'init');
-    assert.strictEqual(details.message, 'init');
-    assert.strictEqual(details.hash, init!.hash);
-    assert.strictEqual(details.authorEmail, 't@t');
-  });
-
-  test('branchesContaining returns the branches that contain the init commit', async () => {
-    const init = await commitNamed('init');
-    assert.deepStrictEqual(await vscode.commands.executeCommand('stagehand.history.branchesContaining', init!.hash), ['integration-branch']);
-  });
-
-  test('changedFiles returns the file the init commit added', async () => {
-    const init = await commitNamed('init');
-    const files = await vscode.commands.executeCommand<ChangedFile[]>('stagehand.history.changedFiles', init!.hash);
-    assert.deepStrictEqual(files, [{ status: 'A', path: 'file.txt', binary: false }]);
-  });
-
-  test('changedFiles with two hashes returns the combined list', async () => {
-    const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
-    const result = await vscode.commands.executeCommand('stagehand.history.changedFiles', [modify.hash, init.hash]);
-    // init added file.txt and modify changed it: added overall, from nothing (init is a root) to modify.
-    assert.deepStrictEqual(result, { files: [{ status: 'A', path: 'file.txt', binary: false, target: modify.hash }], gap: 0 });
   });
 
   const activeDiff = () => {
@@ -208,10 +175,10 @@ suite('webview message handling', () => {
   });
 
   test('loadCommits with a text filter returns exactly the commits whose message contains it; the reply echoes seq', async () => {
-    const all = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', {});
+    const all = await listCommits(repoDir(), {});
     for (const text of ['MOD', 'i', 'nothing like this']) {
       const want = all.filter((c) => c.subject.toLowerCase().includes(text.toLowerCase())).map((c) => c.hash);
-      const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { text } });
+      const got = await listCommits(repoDir(), { filter: { text } });
       assert.deepStrictEqual(got.map((c) => c.hash), want, text);
     }
     assert.ok(all.some((c) => c.subject === 'modify'));
@@ -223,33 +190,25 @@ suite('webview message handling', () => {
     assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['modify']);
   });
 
-  test('a failure replies with an error message', async () => {
-    const replies: ToWebview[] = [];
-    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r), async () => {
-      throw new Error('boom');
-    });
-    assert.deepStrictEqual(replies, [{ type: 'error', kind: 'git', message: 'boom' }]);
-  });
-
   test('in the integration repo, loadCommits through the real command reports no error', async () => {
     const replies: { type: string }[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
     assert.deepStrictEqual(replies.map((r) => r.type), ['snapshot']);
   });
 
-  test('stagehand.history.refs lists the branches; loadCommits with a branch filter returns exactly git rev-list <branch>', async () => {
+  test('listRefs lists the branches; loadCommits with a branch filter returns exactly git rev-list <branch>', async () => {
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repoDir() }).toString().trim();
     const tree = git('rev-parse', 'HEAD^{tree}');
     const side = git('commit-tree', tree, '-p', 'HEAD~1', '-m', 'side only');
     git('update-ref', 'refs/heads/integration-side', side);
     git('update-ref', 'refs/remotes/origin/integration-side', side);
     try {
-      const refs = await vscode.commands.executeCommand<Ref[]>('stagehand.history.refs');
+      const refs = await listRefs(repoDir());
       assert.deepStrictEqual(refs.map((r) => [r.kind, r.full]), [
         ['head', 'HEAD'], ['branch', 'refs/heads/integration-branch'], ['branch', 'refs/heads/integration-side'], ['remote', 'refs/remotes/origin/integration-side'],
       ]);
       for (const branch of ['integration-branch', 'integration-side']) {
-        const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { branches: [`refs/heads/${branch}`] } });
+        const got = await listCommits(repoDir(), { filter: { branches: [`refs/heads/${branch}`] } });
         assert.deepStrictEqual(got.map((c) => c.hash), git('rev-list', '--topo-order', branch).split('\n'), branch);
       }
       // Through the webview's message: the filter reaches the command.
@@ -262,15 +221,15 @@ suite('webview message handling', () => {
     }
   });
 
-  test('stagehand.history.authors lists the authors; loadCommits with an author filter returns only that author\'s commits', async () => {
+  test('listAuthors lists the authors; loadCommits with an author filter returns only that author\'s commits', async () => {
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=J. (Jay) Doe', '-c', 'user.email=j@t', ...args], { cwd: repoDir() }).toString().trim();
     const jay = git('commit-tree', git('rev-parse', 'HEAD^{tree}'), '-p', 'HEAD', '-m', 'by jay');
     git('update-ref', 'refs/heads/integration-jay', jay);
     try {
-      const { authors } = await vscode.commands.executeCommand<{ me?: string; authors: string[] }>('stagehand.history.authors');
+      const { authors } = await listAuthors(repoDir());
       assert.deepStrictEqual(authors, ['J. (Jay) Doe', 't']);
       for (const author of authors) {
-        const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { authors: [author] } });
+        const got = await listCommits(repoDir(), { filter: { authors: [author] } });
         assert.ok(got.length > 0, author);
         assert.ok(got.every((c) => c.authorName === author), author);
       }
@@ -292,25 +251,11 @@ suite('webview message handling', () => {
     const g2 = as('Graph Probe')('commit-tree', tree, '-p', hidden, '-m', 'g2');
     as('t')('update-ref', 'refs/heads/integration-graph', g2);
     try {
-      const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { authors: ['Graph Probe'] } });
+      const got = await listCommits(repoDir(), { filter: { authors: ['Graph Probe'] } });
       assert.deepStrictEqual(got.map((c) => [c.hash, c.graphParents]), [[g2, [{ hash: g1, broken: true }]], [g1, []]]);
       assert.deepStrictEqual(got[0]!.parents, [hidden]);
     } finally {
       as('t')('update-ref', '-d', 'refs/heads/integration-graph');
-    }
-  });
-
-  test('an error kind thrown by a command survives executeCommand and reaches the webview', async () => {
-    const cmd = vscode.commands.registerCommand('stagehand.test.throwNotRepo', () => {
-      throw gitError('not-repo');
-    });
-    try {
-      const replies: ToWebview[] = [];
-      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r), (_c, ...args) =>
-        vscode.commands.executeCommand('stagehand.test.throwNotRepo', ...args));
-      assert.deepStrictEqual(replies, [{ type: 'error', kind: 'not-repo', message: 'Not a git repository' }]);
-    } finally {
-      cmd.dispose();
     }
   });
 
@@ -336,18 +281,6 @@ suite('webview message handling', () => {
     assert.deepStrictEqual(replies, [{ type: 'branches', hash: init!.hash, branches: ['integration-branch'] }]);
   });
 
-  test('changedFiles replies with the hash and the files from the command', async () => {
-    const replies: ToWebview[] = [];
-    const calls: unknown[][] = [];
-    const files = [{ status: 'A', path: 'a.txt', binary: false }];
-    await handleMessage({ type: 'changedFiles', hash: 'abc123' }, (r) => replies.push(r), async (...args) => {
-      calls.push(args);
-      return files;
-    });
-    assert.deepStrictEqual(calls, [['stagehand.history.changedFiles', 'abc123']]);
-    assert.deepStrictEqual(replies, [{ type: 'changedFiles', hash: 'abc123', files }]);
-  });
-
   test('changedFiles through the real command replies with the files of init', async () => {
     const init = await commitNamed('init');
     const replies: ToWebview[] = [];
@@ -361,13 +294,6 @@ suite('webview message handling', () => {
     const hashes = [modify.hash, init.hash];
     await handleMessage({ type: 'changedFiles', hashes }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'changedFiles', hash: hashes, files: [{ status: 'A', path: 'file.txt', binary: false, target: modify.hash }], gap: 0 }]);
-  });
-
-  test('changedFiles with a list of hashes passes the gap and the different-branches error through to the webview', async () => {
-    const replies: ToWebview[] = [];
-    const results = [{ files: [], gap: 3 }, { files: [], gap: 0, error: "Selected commits are on different branches; can't combine" }];
-    for (const result of results) await handleMessage({ type: 'changedFiles', hashes: ['a1', 'b2'] }, (r) => replies.push(r), async () => result);
-    assert.deepStrictEqual(replies, results.map((r) => ({ type: 'changedFiles', hash: ['a1', 'b2'], ...r })));
   });
 
   test('openDiff runs the command with hash, file and preview, and posts no reply', async () => {
@@ -415,6 +341,7 @@ suite('webview message handling', () => {
     const missing = 'f'.repeat(40);
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'commitDetails', hash: missing }, (r) => replies.push(r));
+    await handleMessage({ type: 'commitDetails', hash: 'deadbeef' }, (r) => replies.push(r));
     await handleMessage({ type: 'branchesContaining', hash: missing }, (r) => replies.push(r));
     await handleMessage({ type: 'changedFiles', hash: missing }, (r) => replies.push(r));
     // git's text varies by version; only its presence is checked.
@@ -422,6 +349,7 @@ suite('webview message handling', () => {
     assert.ok(errors.every(Boolean), String(errors));
     assert.deepStrictEqual(replies.map((r) => ({ ...r, error: undefined })), [
       { type: 'details', hash: missing, error: undefined },
+      { type: 'details', hash: 'deadbeef', error: undefined },
       { type: 'branches', hash: missing, branches: [], error: undefined },
       { type: 'changedFiles', hash: missing, files: [], error: undefined },
     ]);
@@ -677,7 +605,7 @@ suite('checkout', () => {
   test('a checkout message asks the webview to reload (keeping its filter), so the HEAD marker moves', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
     // Both commits share a timestamp, so match by hash rather than list order.
-    const refs = async () => Object.fromEntries((await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', {})).map((c) => [c.hash, c.refs]));
+    const refs = async () => Object.fromEntries((await listCommits(repoDir(), {})).map((c) => [c.hash, c.refs]));
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'checkout', hash: init.hash }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'refresh' }]);
@@ -697,7 +625,7 @@ suite('refresh when the repository changes', function () {
     for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) if (await ok()) return;
     assert.fail(`timed out waiting for ${what}`);
   };
-  const first = async () => (await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { skip: 0, limit: 1000 }))[0]!.subject;
+  const first = async () => (await listCommits(repoDir(), { skip: 0, limit: 1000 }))[0]!.subject;
   let disposables: vscode.Disposable[] = [];
   let tip = '';
   setup(() => {

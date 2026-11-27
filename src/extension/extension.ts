@@ -1,11 +1,10 @@
 import * as vscode from 'vscode';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import {
-  branchesContaining, changedFiles, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, historySnapshot, type HistorySnapshot, listAuthors, listCommits, listRefs, localChanges, sequencerState, errText, type ChangedFile, type Combined, type Commit, type CommitDetails, type ErrorKind, type LogFilter,
-} from '../core/git';
+import { currentBranch, errText, fileAtRevision, firstParent, gitError, localChanges, type ChangedFile } from '../core/git';
 import { commandArgs, isOperation, type OperationArgs, type OperationId, operations, type Prompts, runOperation } from '../core/operations';
 import type { ToExtension, ToWebview } from '../core/protocol';
+import { answerQuery, isQuery, wholeViewError } from '../core/queries';
 
 /** The first workspace folder's path; throws the 'no-folder' GitError when there is none. */
 export function repoDir(folders = vscode.workspace.workspaceFolders): string {
@@ -14,7 +13,7 @@ export function repoDir(folders = vscode.workspace.workspaceFolders): string {
   return folder.uri.fsPath;
 }
 
-/** Runs a command; defaults to VS Code's. Injectable so tests can make it fail. */
+/** Runs a command (open diff, compare, copy); defaults to VS Code's. Injectable so tests can record or fail it. */
 type Run = (command: string, ...args: unknown[]) => Thenable<unknown>;
 const runCommand: Run = (command, ...args) => vscode.commands.executeCommand(command, ...args);
 
@@ -84,43 +83,14 @@ export async function handleMessage(
   prompts: Prompts = vscodePrompts,
 ): Promise<void> {
   try {
-    if (msg.type === 'loadCommits') {
-      const { skip, limit, filter, seq } = msg; // seq: echoed so the webview can drop replies to requests it has since replaced
-      if (skip === 0) {
-        // A first page (load, refresh, filter change): commits, banner state, dropdowns and the filter as applied, in one message.
-        post({ type: 'snapshot', seq, limit, ...(await run('stagehand.history.snapshot', { limit, filter }) as HistorySnapshot) });
-      } else {
-        const commits = (await run('stagehand.history.loadCommits', { skip, limit, filter }) ?? []) as Commit[];
-        post({ type: 'commits', skip, limit, seq, commits });
-      }
-    } else if (msg.type === 'commitDetails') {
-      // Failures stay in the details pane.
-      try {
-        post({ type: 'details', details: await run('stagehand.history.commitDetails', msg.hash) as CommitDetails });
-      } catch (err) {
-        post({ type: 'details', hash: msg.hash, error: errText(err) });
-      }
-    } else if (msg.type === 'branchesContaining') {
-      try {
-        post({ type: 'branches', hash: msg.hash, branches: await run('stagehand.history.branchesContaining', msg.hash) as string[] });
-      } catch (err) {
-        post({ type: 'branches', hash: msg.hash, branches: [], error: errText(err) });
-      }
-    } else if (msg.type === 'changedFiles') {
-      // A hash list returns combinedChanges' { files, gap, error? }; a single hash returns the files.
-      const hash = 'hashes' in msg ? msg.hashes : msg.hash;
-      try {
-        const result = await run('stagehand.history.changedFiles', hash);
-        post({ type: 'changedFiles', hash, ...(Array.isArray(result) ? { files: result as ChangedFile[] } : (result as Combined)) });
-      } catch (err) {
-        post({ type: 'changedFiles', hash, files: [], error: errText(err) });
-      }
-    } else if (msg.type === 'openDiff') {
-      await run('stagehand.history.openDiff', msg.hash, msg.file, msg.preview);
+    if (isQuery(msg)) {
+      post(await answerQuery(repoDir(), msg));
     } else if (isOperation(msg.type)) {
       // Prompts, runs, and replies refresh/edited/refusal (nothing if cancelled). Checkout's failures throw: a notification.
       const reply = await runOperation(repoDir(), msg.type, msg as OperationArgs<typeof msg.type>, prompts);
       if (reply) post(reply);
+    } else if (msg.type === 'openDiff') {
+      await run('stagehand.history.openDiff', msg.hash, msg.file, msg.preview);
     } else if (msg.type === 'compareWithLocal') {
       await run('stagehand.compareWithLocal', msg.hash);
     } else if (msg.type === 'copyRevision') {
@@ -129,14 +99,10 @@ export async function handleMessage(
       await vscode.env.clipboard.writeText(msg.text);
     }
   } catch (err) {
-    if (msg.type === 'loadCommits') {
-      // The whole view: GitError carries its kind; anything else is a plain git failure shown as its text.
-      const kind: ErrorKind = (err as { kind?: ErrorKind }).kind ?? 'git';
-      post({ type: 'error', kind, message: errText(err) });
-    } else {
-      // An action that happens in VS Code (diff, compare, copy, checkout): a notification; the view stays.
-      void vscode.window.showErrorMessage(`Stagehand: ${errText(err)}`);
-    }
+    // No workspace folder: a history load still shows the whole-view state.
+    if (msg.type === 'loadCommits') post(wholeViewError(err));
+    // Anything else that happens in VS Code (diff, compare, copy, checkout): a notification; the view stays.
+    else void vscode.window.showErrorMessage(`Stagehand: ${errText(err)}`);
   }
 }
 
@@ -192,17 +158,6 @@ export function historyView(webviewDir: vscode.Uri): vscode.WebviewViewProvider 
 export function activate(context: vscode.ExtensionContext): void {
   const webviewDir = vscode.Uri.joinPath(context.extensionUri, 'out', 'webview');
   context.subscriptions.push(
-    vscode.commands.registerCommand('stagehand.history.loadCommits', ({ skip = 0, limit = 1000, filter = {} as LogFilter } = {}) =>
-      listCommits(repoDir(), { skip, limit, filter }),
-    ),
-    vscode.commands.registerCommand('stagehand.history.snapshot', ({ limit = 1000, filter = {} as LogFilter } = {}) =>
-      historySnapshot(repoDir(), { limit, filter })),
-    vscode.commands.registerCommand('stagehand.history.refs', () => listRefs(repoDir())),
-    vscode.commands.registerCommand('stagehand.history.authors', () => listAuthors(repoDir())),
-    vscode.commands.registerCommand('stagehand.history.commitDetails', (hash: string) => commitDetails(repoDir(), hash)),
-    vscode.commands.registerCommand('stagehand.history.branchesContaining', (hash: string) => branchesContaining(repoDir(), hash)),
-    vscode.commands.registerCommand('stagehand.history.changedFiles', (hash: string | string[]) =>
-      Array.isArray(hash) ? combinedChanges(repoDir(), hash) : changedFiles(repoDir(), hash)),
     vscode.commands.registerCommand('stagehand.history.openDiff', openDiff),
     vscode.commands.registerCommand('stagehand.copyRevision', async (hashes: string[]) => {
       await vscode.env.clipboard.writeText(hashes.join(' '));
@@ -215,7 +170,6 @@ export function activate(context: vscode.ExtensionContext): void {
       if (reply?.type === 'refusal') throw new Error(reply.message);
       return reply;
     })),
-    vscode.commands.registerCommand('stagehand.history.sequencerState', () => sequencerState(repoDir())),
     vscode.workspace.registerTextDocumentContentProvider('stagehand', {
       provideTextDocumentContent: (uri) => (uri.query ? fileAtRevision(repoDir(), uri.query, uri.path.slice(1)) : ''),
     }),

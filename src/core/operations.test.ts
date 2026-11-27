@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { currentBranch } from './git';
-import { fakePrompts } from './fakePrompts';
-import { commandArgs, operations, runOperation } from './operations';
+import { fakePrompts } from './fakePrompts.test-helper';
+import { commandArgs, NotifyError, operations, runOperation } from './operations';
 import { createTestRepo, type TestRepo } from './testRepo';
 
 let repo: TestRepo;
@@ -59,7 +59,7 @@ it('checkout: no to Stash & Checkout replies nothing and touches nothing; any ot
   expect(await rev('HEAD')).toBe(b);
   expect(await readFile(join(repo.dir, 'f.txt'), 'utf8')).toBe('dirty\n');
   expect(await repo.git('stash', 'list')).toBe('');
-  await expect(runOperation(repo.dir, 'checkout', { hash: 'not-a-hash' }, prompts)).rejects.toThrow();
+  await expect(runOperation(repo.dir, 'checkout', { hash: 'not-a-hash' }, prompts)).rejects.toThrow(NotifyError);
 });
 
 it('revert of a merge replies with a refusal', async () => {
