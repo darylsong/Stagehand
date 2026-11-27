@@ -1,18 +1,23 @@
-import type { ChangedFile, Commit, CommitDetails, LogFilter, Ref, SequencerState } from '../core/git';
+import type { ChangedFile, CommitDetails, Ref } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 import { fileTree, type TreeNode } from '../core/fileTree';
-import { graph, type GraphRow, type Lanes } from '../core/graph';
+import type { GraphRow } from '../core/graph';
+import { atHead, createHistoryModel, type HistoryView, type Intent, type Layout, type Pane } from './historyModel';
 
-/** Splitter positions in px and the filter, kept in the webview state (VS Code restores it when the view reloads). */
-type Column = 'graph' | 'author' | 'date' | 'hash';
-interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Exclude<Column, 'graph'>, number>>; hidden?: Column[]; filter?: LogFilter }
+// main.ts only renders the model's view() and maps DOM events to its intents; the model holds all state.
 declare function acquireVsCodeApi(): { postMessage(msg: ToExtension): void; getState?(): Layout | undefined; setState?(s: Layout): void };
 // Standalone (browser/Playwright) there is no VS Code API; tests post messages directly.
 const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : undefined;
-const post = (msg: ToExtension) => vscode?.postMessage(msg);
-const layout: Layout = vscode?.getState?.() ?? {};
-const save = () => vscode?.setState?.(layout);
-const filtered = () => Object.values(layout.filter ?? {}).some((v) => v?.length);
+const model = createHistoryModel(vscode?.getState?.() ?? {});
+const view = () => model.view();
+/** Posts what the model asks for, stores the layout and repaints. */
+function dispatch({ posts }: { posts: ToExtension[] }): void {
+  for (const m of posts) vscode?.postMessage(m);
+  vscode?.setState?.(view().layout);
+  const app = document.getElementById('app');
+  if (app) paint(app);
+}
+const act = (intent: Intent) => dispatch(model.act(intent));
 
 const DAY = 86400000;
 const dayNumber = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY; // local calendar day
@@ -91,92 +96,19 @@ function graphCell(g: GraphRow, isHead: boolean): Element {
 }
 
 export const ROW_HEIGHT = 22; // px; must match .row height in index.html
-export const PAGE = 1000;
+
 const OVERSCAN = 10; // rows rendered above and below the viewport
-const PREFETCH = 200; // request the next page when the viewport is this many rows from the end
 
-let commits: Commit[] = [];
-let graphRows: GraphRow[] = []; // graph(commits), row for row
-let lanes: Lanes | undefined; // the graph's state after the last loaded commit
-let selected = new Set<number>(); // indices into commits
-let anchor = -1; // where a Shift range starts
-let lead = -1; // the row Up/Down move from
-let filesKey = ''; // the changedFiles request whose reply we're waiting for
-let branches: { hash: string; names: string[]; error?: string } | undefined; // the latest branchesContaining reply for the selected commit
-let showBranches = false; // the "In N branches" list is expanded
-let loading = true; // the first page is requested on load
-let done = false; // a short page came back: no more commits
-let stopped: SequencerState | undefined; // a stopped revert/cherry-pick (from the last first-page reply)
-let refusal: string | undefined; // why the last revert/cherry-pick/continue/abort/edit/new branch/tag/reset/undo was refused
-let keepNotice = false; // the next first page answers a watcher refresh: keep refusal
-let details: CommitDetails | undefined; // the details last shown in the pane
-let editing: string | undefined; // the commit whose message dialog waits for its details
-let renamed: { from: string; to: string } | undefined; // an edited commit's new hash, for the next first page to select
-let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
-let listFiltered = false; // the shown list answers a filtered request (its empty state says so)
-let seq = 0; // the latest loadCommits request; replies to older ones are dropped
-let refs: Ref[] = []; // the Branch dropdown's choices, from the last snapshot
-let authors: { me?: string; authors: string[] } = { authors: [] }; // the User dropdown's choices, from the last snapshot
-
-const atHead = (c: Commit) => c.refs.some((r) => r.kind === 'head' || r.current);
-
-/** One commit selected, and it is HEAD or reachable from it through the loaded commits' parents. */
-function canEdit(): boolean {
-  const target = selectedHash();
-  const head = commits.find(atHead);
-  if (!target || !head) return false;
-  // ponytail: walks the loaded commits on each call (menu open / F2); cache per page if that gets slow.
-  const byHash = new Map(commits.map((c) => [c.hash, c]));
-  const seen = new Set<string>();
-  const todo = [head.hash];
-  while (todo.length) {
-    const h = todo.pop()!;
-    if (h === target) return true;
-    if (seen.has(h)) continue;
-    seen.add(h);
-    todo.push(...(byHash.get(h)?.parents ?? []));
-  }
-  return false;
-}
-
-/** Go to Parent: the selected commit's first parent hash; undefined for a root, several selected, or a parent the finished log never showed. */
-function parentOf(): string | undefined {
-  const c = selected.size === 1 ? commits[[...selected][0]!] : undefined;
-  const p = c?.parents[0];
-  return p && (!done || commits.some((x) => x.hash === p)) ? p : undefined;
-}
-
-/** Go to Child: the nearest row above the selected one that has it as a parent; -1 when none is loaded. */
-function childOf(): number {
-  if (selected.size !== 1) return -1;
-  const i = [...selected][0]!;
-  for (let k = i - 1; k >= 0; k--) if (commits[k]!.parents.includes(commits[i]!.hash)) return k;
-  return -1;
-}
-
-function goChild(list: HTMLElement): void {
-  select(list, childOf());
-}
-
-/** Selects the first parent, loading pages until it shows up. */
-function goParent(list: HTMLElement): void {
-  const p = parentOf();
-  if (!p) return;
-  const i = commits.findIndex((c) => c.hash === p);
-  if (i >= 0) return select(list, i);
-  seeking = p;
-  if (!loading) loadMore();
-}
-
-/** Opens the message dialog for the selected commit once its details (the full message) are here. */
-function editMessage(): void {
-  editing = selectedHash();
-  if (details && details.hash === editing) showEditor(details);
+/** True when `deps` differ from those `el` was last rendered with (kept on the element), and records them: skips repainting what didn't change. */
+function changed(el: Element, ...deps: unknown[]): boolean {
+  const e = el as Element & { deps?: unknown[] };
+  if (e.deps?.length === deps.length && e.deps.every((d, i) => d === deps[i])) return false;
+  e.deps = deps;
+  return true;
 }
 
 /** A modal dialog with the full message; Save (or Cmd/Ctrl+Enter) posts editMessage, Esc or Cancel closes it. */
 function showEditor(d: CommitDetails): void {
-  editing = undefined;
   document.querySelector('.edit-dialog')?.remove();
   const dialog = document.createElement('dialog');
   dialog.className = 'edit-dialog';
@@ -194,7 +126,7 @@ function showEditor(d: CommitDetails): void {
   const apply = () => {
     if (save.disabled) return;
     dialog.close();
-    post({ type: 'editMessage', hash: d.hash, message: box.value });
+    act({ type: 'saveMessage', hash: d.hash, message: box.value });
   };
   box.addEventListener('input', update);
   box.addEventListener('keydown', (e) => {
@@ -220,45 +152,17 @@ function showEditor(d: CommitDetails): void {
   box.focus();
 }
 
-/** Asks for a page of commits with the current filter. */
-function load(skip: number, limit: number): void {
-  loading = true;
-  post({ type: 'loadCommits', skip, limit, seq: ++seq, ...(filtered() ? { filter: layout.filter } : {}) });
-}
-
-/** Reloads every loaded commit (at least a page); the skip-0 reply keeps the selection. */
-function refresh(): void {
-  // ponytail: reloads all loaded rows in one request; fine for tens of thousands, page it if that gets slow.
-  load(0, Math.max(PAGE, commits.length));
-}
-
-const loadMore = () => load(commits.length, PAGE);
-
-/** Sets the search text (trimmed; empty clears it) and, if it changed, saves it and reloads from the first page. */
-function setText(value: string): void {
-  const text = value.trim() || undefined;
-  if (text === layout.filter?.text) return;
-  layout.filter = { ...layout.filter, text };
-  applyFilter();
-}
-
-/** Saves the filter, relabels the toolbar and reloads from the first page. The list changes only when the reply arrives (one repaint). */
-function applyFilter(): void {
-  save();
-  updateDropdowns();
-  load(0, PAGE);
-}
-
-/** The toolbar's search box: runs 300 ms after typing stops, at once on Enter; Escape or its ✕ clears it. */
+/** The toolbar's search box: runs 300 ms after typing stops, at once on Enter; Escape or its ✕ clears it. A trimmed, unchanged text does nothing. */
 function searchBox(): HTMLInputElement {
   const box = Object.assign(document.createElement('input'), {
-    type: 'search', className: 'search', placeholder: 'Search message or hash', value: layout.filter?.text ?? '', spellcheck: false,
+    type: 'search', className: 'search', placeholder: 'Search message or hash', value: view().filter.text ?? '', spellcheck: false,
   });
   box.setAttribute('aria-label', 'Search commits');
   let timer: ReturnType<typeof setTimeout> | undefined;
   const now = () => {
     clearTimeout(timer);
-    setText(box.value);
+    const text = box.value.trim() || undefined;
+    if (text !== view().filter.text) act({ type: 'filter', filter: { ...view().filter, text } });
   };
   box.addEventListener('input', () => {
     clearTimeout(timer);
@@ -272,11 +176,8 @@ function searchBox(): HTMLInputElement {
   return box;
 }
 
-/** Sets one filter field (an empty list clears it), saves and reloads. */
-function setFilter(key: 'branches' | 'authors', values: string[]): void {
-  layout.filter = { ...layout.filter, [key]: values.length ? values : undefined };
-  applyFilter();
-}
+/** Sets one filter field (an empty list clears it) and reloads. */
+const setFilter = (key: 'branches' | 'authors', values: string[]) => act({ type: 'filter', filter: { ...view().filter, [key]: values.length ? values : undefined } });
 
 /**
  * A toolbar dropdown: a button (`label()`), a ✕ that clears it, and a popover with a narrow-as-you-type box above
@@ -337,40 +238,45 @@ function dropdown(cls: string, label: () => string, items: () => { value: string
 const updateDropdowns = () => document.querySelectorAll('.dropdown').forEach((d) => d.dispatchEvent(new Event('update')));
 
 function branchDropdown(): HTMLElement {
-  const ticked = () => layout.filter?.branches ?? [];
+  const ticked = () => view().filter.branches ?? [];
   return dropdown('branch-filter', () => {
     const b = ticked();
-    return b.length === 0 ? 'Branch' : b.length === 1 ? `Branch: ${refs.find((r) => r.full === b[0])?.name ?? b[0]}` : `Branch: ${b.length} selected`;
-  }, () => refs.map((r) => ({ value: r.full, text: r.name })), ticked, (values) => setFilter('branches', values));
+    return b.length === 0 ? 'Branch' : b.length === 1 ? `Branch: ${view().refs.find((r) => r.full === b[0])?.name ?? b[0]}` : `Branch: ${b.length} selected`;
+  }, () => view().refs.map((r) => ({ value: r.full, text: r.name })), ticked, (values) => setFilter('branches', values));
 }
 
 function userDropdown(): HTMLElement {
-  const ticked = () => layout.filter?.authors ?? [];
+  const ticked = () => view().filter.authors ?? [];
   return dropdown('user-filter', () => {
     const a = ticked();
-    return a.length === 0 ? 'User' : a.length === 1 ? `User: ${a[0] === authors.me ? 'me' : a[0]}` : `User: ${a.length} selected`;
-  }, () => [...(authors.me ? [{ value: authors.me, text: 'me' }] : []), ...authors.authors.map((a) => ({ value: a, text: a }))],
-  ticked, (values) => setFilter('authors', values));
+    return a.length === 0 ? 'User' : a.length === 1 ? `User: ${a[0] === view().authors.me ? 'me' : a[0]}` : `User: ${a.length} selected`;
+  }, () => {
+    const { me, authors } = view().authors;
+    return [...(me ? [{ value: me, text: 'me' }] : []), ...authors.map((a) => ({ value: a, text: a }))];
+  }, ticked, (values) => setFilter('authors', values));
 }
 
 const COLUMNS = [['graph', 'Graph'], ['author', 'Author'], ['date', 'Date'], ['hash', 'Hash']] as const;
 
-/** Hides the columns the user unticked (`off-<col>` on `.main`), then refits the rest. */
-function applyColumns(main: HTMLElement): void {
-  for (const [col] of COLUMNS) main.classList.toggle(`off-${col}`, !!layout.hidden?.includes(col));
-  const list = main.querySelector<HTMLElement>('.commits');
-  if (list) fitColumns(list);
+/** The layout's sizes and column choices: `off-<col>` on `.main` hides the columns the user unticked. */
+function applyLayout(root: HTMLElement, main: HTMLElement): void {
+  const l = view().layout;
+  for (const [col] of COLUMNS) main.classList.toggle(`off-${col}`, !!l.hidden?.includes(col));
+  for (const col of ['author', 'date', 'hash'] as const) {
+    const w = l.columns?.[col];
+    if (w) main.style.setProperty(`--col-${col}`, `${w}px`);
+    else main.style.removeProperty(`--col-${col}`);
+  }
+  if (l.paneWidth) root.querySelector<HTMLElement>('.details')!.style.width = `${l.paneWidth}px`;
+  if (l.filesHeight) root.querySelector<HTMLElement>('.files')!.style.height = `${l.filesHeight}px`;
 }
 
 /** The toolbar's Columns menu: a checkbox per optional column; Subject always shows. */
 function columnChooser(): HTMLElement {
   return dropdown('column-chooser', () => 'Columns', () => COLUMNS.map(([value, text]) => ({ value, text })),
-    () => COLUMNS.map(([c]) => c).filter((c) => !layout.hidden?.includes(c)), (shown) => {
+    () => COLUMNS.map(([c]) => c).filter((c) => !view().layout.hidden?.includes(c)), (shown) => {
       const hidden = COLUMNS.map(([c]) => c).filter((c) => !shown.includes(c));
-      layout.hidden = hidden.length ? hidden : undefined;
-      save();
-      applyColumns(document.querySelector<HTMLElement>('.main')!);
-      updateDropdowns();
+      act({ type: 'layout', layout: { hidden: hidden.length ? hidden : undefined } });
     }, true);
 }
 
@@ -378,34 +284,35 @@ function columnChooser(): HTMLElement {
 function clearFilters(): void {
   const box = document.querySelector<HTMLInputElement>('.search');
   if (box) box.value = '';
-  layout.filter = {};
-  applyFilter();
+  act({ type: 'filter', filter: {} });
 }
 
-/** Renders only the rows in (and just around) the viewport; requests the next page near the end. */
+/** Renders only the rows in (and just around) the viewport, and tells the model which (it asks for the next page near the end). */
 function renderRows(list: HTMLElement): void {
+  const v = view();
   const rows = list.querySelector<HTMLElement>('.rows')!;
   const first = Math.max(0, Math.floor(list.scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const last = Math.min(commits.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW_HEIGHT) + OVERSCAN);
+  const last = Math.min(v.commits.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW_HEIGHT) + OVERSCAN);
   const els: HTMLElement[] = [];
   for (let i = first; i < last; i++) {
-    const c = commits[i]!;
+    const c = v.commits[i]!;
     const row = document.createElement('div');
     const head = atHead(c);
-    row.className = `row${selected.has(i) ? ' selected' : ''}${head ? ' head' : ''}${c.parents.length > 1 ? ' merge' : ''}`;
+    const on = v.selected.has(i);
+    row.className = `row${on ? ' selected' : ''}${head ? ' head' : ''}${c.parents.length > 1 ? ' merge' : ''}`;
     row.dataset.index = String(i);
     row.style.top = `${i * ROW_HEIGHT}px`;
     row.title = c.hash;
     row.setAttribute('role', 'option');
-    row.setAttribute('aria-selected', String(selected.has(i)));
+    row.setAttribute('aria-selected', String(on));
     const title = cell('title', '');
     title.append(cell('subject', c.subject), labels(c.refs));
     const date = cell('date', formatDate(c.authorDate));
     date.title = new Date(c.authorDate).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long' });
-    row.append(graphCell(graphRows[i]!, head), title, cell('author', c.authorName), date, cell('hash', c.hash.slice(0, 8)));
+    row.append(graphCell(v.graphRows[i]!, head), title, cell('author', c.authorName), date, cell('hash', c.hash.slice(0, 8)));
     els.push(row);
   }
-  if (!commits.length && listFiltered) {
+  if (!v.commits.length && v.listFiltered) {
     const link = Object.assign(document.createElement('button'), { className: 'clear-filters', textContent: 'Clear filters' });
     link.addEventListener('click', clearFilters);
     const empty = cell('empty', 'No commits match the filters. ');
@@ -414,106 +321,44 @@ function renderRows(list: HTMLElement): void {
   }
   rows.replaceChildren(...els);
   // The header's graph gap matches the top row's graph, so Subject starts where its subject does.
-  const graphWidth = `${(graphRows[Math.floor(list.scrollTop / ROW_HEIGHT)]?.width ?? 0) * LANE}px`;
+  const graphWidth = `${(v.graphRows[Math.floor(list.scrollTop / ROW_HEIGHT)]?.width ?? 0) * LANE}px`;
   const headGraph = list.parentElement?.querySelector<HTMLElement>('.head-graph');
   if (headGraph && headGraph.style.width !== graphWidth) {
     headGraph.style.width = graphWidth;
     fitColumns(list);
   }
-  if (!loading && !done && last >= commits.length - PREFETCH) loadMore();
+  // Only a page request can come back, and nothing shows it: post it without repainting.
+  for (const m of model.act({ type: 'visible', first, last }).posts) vscode?.postMessage(m);
 }
 
-const range = (a: number, b: number) => Array.from({ length: Math.abs(a - b) + 1 }, (_, k) => Math.min(a, b) + k);
-
-/** Plain: select only i. toggle (Cmd/Ctrl): add/remove i. extend (Shift): anchor..i. */
-function select(list: HTMLElement, i: number, mode: 'plain' | 'toggle' | 'extend' = 'plain'): void {
-  if (i < 0 || i >= commits.length) return;
-  if (mode === 'plain' && selected.size === 1 && selected.has(i)) return;
-  editing = undefined; // a dialog still waiting for its details is dropped once the selection changes
-  seeking = undefined; // so is a Go to Parent still loading pages
-  if (mode === 'extend' && anchor >= 0) selected = new Set(range(anchor, i));
-  else if (mode === 'toggle') {
-    if (!selected.delete(i)) selected.add(i);
-    anchor = i;
-  } else {
-    selected = new Set([i]);
-    anchor = i;
-  }
-  lead = i;
-  // Keep the selected row in view (the virtual-list version of scrollIntoView({block:'nearest'})).
-  const top = i * ROW_HEIGHT;
-  if (top < list.scrollTop) list.scrollTop = top;
-  else if (top + ROW_HEIGHT > list.scrollTop + list.clientHeight) list.scrollTop = top + ROW_HEIGHT - list.clientHeight;
-  renderRows(list);
-  showSelection();
-}
-
-/** Points the details pane at the selection: details + files for one, count + combined files for several. */
-function showSelection(): void {
-  const info = document.querySelector<HTMLElement>('.info')!;
-  const files = document.querySelector<HTMLElement>('.files')!;
-  const hashes = [...selected].sort((a, b) => a - b).map((k) => commits[k]!.hash);
-  filesKey = JSON.stringify(hashes.length === 1 ? hashes[0] : hashes);
-  if (hashes.length === 1) {
-    const hash = hashes[0]!;
-    post({ type: 'commitDetails', hash });
-    post({ type: 'changedFiles', hash });
-    post({ type: 'branchesContaining', hash });
-    return;
-  }
-  info.replaceChildren(...(hashes.length ? [cell('selection-count', `${hashes.length} commits selected`)] : []));
-  files.replaceChildren();
-  if (hashes.length) post({ type: 'changedFiles', hashes });
-}
-
-/** The row context menu, in Rider's order: Copy, Cherry-Pick (no merges) │ Checkout, Compare with Local (one commit only) │ Reset Current Branch to Here… (one commit), Revert (no merges), Undo Commit… (HEAD only, not a merge or the root) │ Edit Commit Message… (one commit in HEAD) │ New Branch…, New Tag… │ Go to Child / Parent Commit. Inapplicable items are disabled. */
+/** The row context menu, built from the model's items; separators between groups, inapplicable items disabled. */
 function showMenu(list: HTMLElement, x: number, y: number): void {
   hideMenu();
-  const picked = [...selected].sort((a, b) => a - b).map((i) => commits[i]!);
   const menu = document.createElement('div');
   menu.className = 'menu';
   menu.setAttribute('role', 'menu');
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
-  const item = (text: string, msg: ToExtension | (() => void), disabled = false) => { // msg: posted, or a function to call
+  menu.append(...view().menu.map((m) => {
+    if (m === 'separator') return Object.assign(document.createElement('div'), { className: 'menu-separator', role: 'separator' });
     const el = document.createElement('button');
     el.className = 'menu-item';
     el.setAttribute('role', 'menuitem');
-    el.textContent = text;
-    el.disabled = disabled;
-    if (!disabled) {
+    el.textContent = m.label;
+    el.disabled = !m.enabled;
+    if (m.enabled) {
       el.addEventListener('click', () => {
         hideMenu();
-        if (typeof msg === 'function') msg();
-        else post(msg);
+        if (m.command === 'child' || m.command === 'parent') list.focus(); // focus back: ←/→ go on from there
+        act({ type: 'command', command: m.command });
       });
     }
     return el;
-  };
-  const separator = () => Object.assign(document.createElement('div'), { className: 'menu-separator', role: 'separator' });
-  const hasMerge = picked.some((c) => c.parents.length > 1);
-  const hashes = picked.map((c) => c.hash);
-  menu.append(item('Copy Revision Number', copyMessage()),
-    item(picked.length === 1 ? 'Cherry-Pick' : `Cherry-Pick ${picked.length} Commits`, { type: 'cherryPick', hashes }, hasMerge), separator(),
-    item('Checkout', { type: 'checkout', hash: picked[0]!.hash }, picked.length !== 1),
-    item('Compare with Local', { type: 'compareWithLocal', hash: picked[0]!.hash }, picked.length !== 1), separator());
-  menu.append(item('Reset Current Branch to Here…', { type: 'reset', hash: picked[0]!.hash }, picked.length !== 1),
-    item(picked.length === 1 ? 'Revert Commit' : `Revert ${picked.length} Commits`,
-    { type: 'revert', hashes }, hasMerge),
-    item('Undo Commit…', { type: 'undoCommit', hash: picked[0]!.hash }, !(picked.length === 1 && atHead(picked[0]!) && picked[0]!.parents.length === 1)), separator(),
-    item('Edit Commit Message…', editMessage, !canEdit()), separator(),
-    item('New Branch…', { type: 'newBranch', hash: picked[0]!.hash }, picked.length !== 1),
-    item('New Tag…', { type: 'newTag', hash: picked[0]!.hash }, picked.length !== 1), separator(),
-    item('Go to Child Commit', () => { list.focus(); goChild(list); }, childOf() < 0), // focus back: ←/→ go on from there
-    item('Go to Parent Commit', () => { list.focus(); goParent(list); }, !parentOf()));
+  }));
   document.body.append(menu);
   menu.querySelector<HTMLElement>('.menu-item:not(:disabled)')?.focus();
 }
-/** Copy the selected hashes, list order (newest first). */
-const copyMessage = (): ToExtension => ({ type: 'copyRevision', hashes: [...selected].sort((a, b) => a - b).map((i) => commits[i]!.hash) });
 const hideMenu = () => document.querySelector('.menu')?.remove();
-
-const selectedHash = () => (selected.size === 1 ? commits[[...selected][0]!]?.hash : undefined);
 
 function field(label: string, value: string): HTMLElement {
   const el = document.createElement('div');
@@ -529,14 +374,14 @@ function banner(gap = 0, error?: string): HTMLElement[] {
   return [];
 }
 
-function renderFiles(el: HTMLElement, hash: string | string[], files: ChangedFile[], gap?: number, error?: string): void {
-  el.replaceChildren(...banner(gap, error), ...treeRows(fileTree(files), hash, 0));
+function renderFiles(el: HTMLElement, f: HistoryView['files']): void {
+  el.replaceChildren(...(f ? [...banner(f.gap, f.error), ...treeRows(fileTree(f.files), 0)] : []));
 }
 
 /** Tree rows, indented by depth: a folder is a header (twisty, name, file count) above its children; all start expanded. */
-function treeRows(nodes: TreeNode[], hash: string | string[], depth: number): HTMLElement[] {
+function treeRows(nodes: TreeNode[], depth: number): HTMLElement[] {
   return nodes.map((n) => {
-    if (n.kind === 'file') return fileRow(n.file, n.name, hash, depth);
+    if (n.kind === 'file') return fileRow(n.file, n.name, depth);
     const group = document.createElement('div');
     group.className = 'folder-group';
     const head = document.createElement('div');
@@ -553,13 +398,13 @@ function treeRows(nodes: TreeNode[], hash: string | string[], depth: number): HT
     });
     const children = document.createElement('div');
     children.className = 'folder-children';
-    children.append(...treeRows(n.children, hash, depth + 1));
+    children.append(...treeRows(n.children, depth + 1));
     group.append(head, children);
     return group;
   });
 }
 
-function fileRow(f: ChangedFile, name: string, hash: string | string[], depth: number): HTMLElement {
+function fileRow(f: ChangedFile, name: string, depth: number): HTMLElement {
   const row = document.createElement('div');
   row.className = 'file';
   row.tabIndex = 0;
@@ -570,8 +415,7 @@ function fileRow(f: ChangedFile, name: string, hash: string | string[], depth: n
     row.append(cell('binary', 'Binary file changed'));
     return row;
   }
-  // Combined lists: the file carries base/target and the extension diffs those; hash is then just the newest commit.
-  const open = (preview: boolean) => post({ type: 'openDiff', hash: typeof hash === 'string' ? hash : hash[0]!, file: f, preview });
+  const open = (preview: boolean) => act({ type: 'openDiff', file: f, preview });
   row.addEventListener('click', () => open(true));
   row.addEventListener('dblclick', () => open(false));
   row.addEventListener('keydown', (e) => {
@@ -580,31 +424,36 @@ function fileRow(f: ChangedFile, name: string, hash: string | string[], depth: n
   return row;
 }
 
+type DetailsPane = Extract<Pane, { kind: 'details' }>;
+
 /** "In N branches" plus a Hide/Show toggle for the names; empty until the reply for the shown commit arrives. */
-function renderBranches(el: HTMLElement, hash: string): void {
-  if (branches?.hash !== hash) {
-    el.replaceChildren();
+function renderBranches(el: HTMLElement, p: DetailsPane): void {
+  const b = p.branches;
+  if (!b) return;
+  if (b.error) {
+    el.replaceChildren(cell('banner banner-error pane-error', b.error));
     return;
   }
-  if (branches.error) {
-    el.replaceChildren(cell('banner banner-error pane-error', branches.error));
-    return;
-  }
-  const n = branches.names.length;
+  const n = b.names.length;
   el.replaceChildren(cell('branch-count', `In ${n} ${n === 1 ? 'branch' : 'branches'}`));
   if (!n) return;
   const toggle = document.createElement('button');
   toggle.className = 'branches-toggle';
-  toggle.textContent = showBranches ? 'Hide' : 'Show';
-  toggle.addEventListener('click', () => {
-    showBranches = !showBranches;
-    renderBranches(el, hash);
-  });
+  toggle.textContent = p.showBranches ? 'Hide' : 'Show';
+  toggle.addEventListener('click', () => act({ type: 'toggleBranches' }));
   el.append(toggle);
-  if (showBranches) el.append(cell('branch-list', branches.names.join(', ')));
+  if (p.showBranches) el.append(cell('branch-list', b.names.join(', ')));
 }
 
-function renderDetails(pane: HTMLElement, d: CommitDetails): void {
+function renderPane(info: HTMLElement, p: Pane): void {
+  if (p.kind === 'empty') info.replaceChildren();
+  else if (p.kind === 'count') info.replaceChildren(cell('selection-count', `${p.n} commits selected`));
+  else if (p.kind === 'error') info.replaceChildren(cell('banner banner-error pane-error', p.message));
+  else renderDetails(info, p);
+}
+
+function renderDetails(pane: HTMLElement, p: DetailsPane): void {
+  const d = p.details;
   const cut = d.message.indexOf('\n\n');
   const body = document.createElement('pre');
   body.className = 'message-body';
@@ -613,20 +462,20 @@ function renderDetails(pane: HTMLElement, d: CommitDetails): void {
   const when = `${date.toLocaleDateString()} at ${date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
   // Labels: the same icons as the row, each with its full name (the pane has room for all of them).
   const refs = cell('detail-refs', '');
-  refs.append(...withHead(commits[[...selected][0]!]?.refs ?? []).map((r) => {
+  refs.append(...withHead(p.refs).map((r) => {
     const label = cell('detail-ref', '');
     label.append(refIcon(r.kind), cell('ref-name', r.name));
     return label;
   }));
   const inBranches = document.createElement('div');
   inBranches.className = 'in-branches';
-  renderBranches(inBranches, d.hash);
+  renderBranches(inBranches, p);
   const hash = field('Hash', d.hash);
   const copy = document.createElement('button');
   copy.className = 'copy';
   copy.textContent = 'Copy';
   copy.title = 'Copy full hash';
-  copy.addEventListener('click', () => post({ type: 'copy', text: d.hash }));
+  copy.addEventListener('click', () => act({ type: 'copyHash' }));
   hash.append(copy);
   pane.replaceChildren(
     cell('message-subject', cut < 0 ? d.message : d.message.slice(0, cut)),
@@ -639,128 +488,49 @@ function renderDetails(pane: HTMLElement, d: CommitDetails): void {
   );
 }
 
-export function render(root: HTMLElement, msg: ToWebview): void {
-  if (msg.type === 'error') {
+/** Draws view(): each part only when what it shows changed (rows always: they follow the scroll position). */
+function paint(root: HTMLElement): void {
+  const v = view();
+  if (v.error) {
     // The text comes from src/core: a plain state message, or git's error text for kind 'git'.
-    root.replaceChildren(cell(`message state-${msg.kind}`, msg.message));
+    if (changed(root, v.error)) root.replaceChildren(cell(`message state-${v.error.kind}`, v.error.message));
     return;
   }
-  if (msg.type === 'changedFiles') {
-    const el = root.querySelector<HTMLElement>('.files');
-    if (el && JSON.stringify(msg.hash) === filesKey) renderFiles(el, msg.hash, msg.files, msg.gap, msg.error);
-    return;
+  if (!v.ready) return;
+  const list = root.querySelector<HTMLElement>('.commits') ?? build(root);
+  const main = list.parentElement!;
+  // Every list-level change for a filter lands in one paint, with the rows, so a filter change repaints once.
+  const notice = main.querySelector<HTMLElement>('.notice')!;
+  if (changed(notice, v.refusal, v.stopped)) renderNotice(notice, v);
+  if (changed(main.querySelector('.toolbar')!, v.filter, v.refs, v.authors, v.layout.hidden)) updateDropdowns();
+  applyLayout(root, main);
+  list.querySelector<HTMLElement>('.spacer')!.style.height = `${v.commits.length * ROW_HEIGHT}px`;
+  if (v.reveal && changed(list, v.reveal)) {
+    // Keep the selected row in view (the virtual-list version of scrollIntoView({block:'nearest'})).
+    const top = v.reveal.index * ROW_HEIGHT;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + ROW_HEIGHT > list.scrollTop + list.clientHeight) list.scrollTop = top + ROW_HEIGHT - list.clientHeight;
   }
-  if (msg.type === 'details') {
-    const pane = root.querySelector<HTMLElement>('.info');
-    // Ignore late replies for a commit that is no longer selected.
-    if (!pane || ('details' in msg ? msg.details.hash : msg.hash) !== selectedHash()) return;
-    if (!('details' in msg)) {
-      // The list stays; only the pane says what went wrong.
-      details = undefined;
-      pane.replaceChildren(cell('banner banner-error pane-error', msg.error));
-      return;
-    }
-    details = msg.details;
-    renderDetails(pane, msg.details);
-    if (editing === msg.details.hash) showEditor(msg.details);
-    return;
-  }
-  if (msg.type === 'branches') {
-    // Ignore late replies for a commit that is no longer selected.
-    if (msg.hash !== selectedHash()) return;
-    branches = { hash: msg.hash, names: msg.branches, error: msg.error };
-    const el = root.querySelector<HTMLElement>('.in-branches');
-    if (el) renderBranches(el, msg.hash);
-    return;
-  }
-  if (msg.type === 'refusal') {
-    refusal = msg.message;
-    renderNotice(root);
-    return;
-  }
-  if (msg.type === 'refresh') {
-    keepNotice ||= msg.external === true;
-    refresh();
-    return;
-  }
-  if (msg.type === 'edited') {
-    renamed = { from: msg.hash, to: msg.newHash };
-    refresh();
-    return;
-  }
-  if (msg.seq !== undefined && msg.seq < seq) return; // a reply to a request since replaced (e.g. an older search)
-  if (msg.type === 'snapshot') {
-    refs = msg.refs;
-    authors = msg.authors;
-    // The filter as core applied it: saved branches and authors that no longer exist are dropped, without a second request.
-    if (filtered()) {
-      layout.filter = msg.appliedFilter;
-      save();
-    }
-    updateDropdowns();
-  }
-  loading = false;
-  done = msg.commits.length < (msg.limit ?? PAGE);
-  const existing = root.querySelector<HTMLElement>('.commits');
-  if (msg.type === 'commits' && msg.skip > 0) {
-    // Next page: append if it continues the list we have; drop anything else (e.g. a page for an old list).
-    if (!existing || msg.skip !== commits.length) return;
-    commits = commits.concat(msg.commits);
-    const g = graph(msg.commits, lanes);
-    graphRows = graphRows.concat(g.rows);
-    lanes = g.state;
-    existing.querySelector<HTMLElement>('.spacer')!.style.height = `${commits.length * ROW_HEIGHT}px`;
-    renderRows(existing);
-    if (seeking) {
-      const i = commits.findIndex((c) => c.hash === seeking);
-      if (i >= 0) select(existing, i);
-      else if (done) seeking = undefined;
-      else if (!loading) loadMore(); // renderRows may have asked already
-    }
-    return;
-  }
-  seeking = undefined; // a first page replaces the list; the user can press → again
-  // A refresh (or any first page): keep the selected commits that are still in the list, by hash.
-  // An edited commit is kept selected under its new hash.
-  const rename = (h: string) => (h === renamed?.from ? renamed.to : h);
-  const before = [...selected].map((i) => rename(commits[i]!.hash));
-  const hashAt = (i: number) => rename(commits[i]?.hash ?? '');
-  const wasRenamed = renamed !== undefined;
-  renamed = undefined;
-  const [anchorHash, leadHash] = [hashAt(anchor), hashAt(lead)];
-  commits = msg.commits;
-  ({ rows: graphRows, state: lanes } = graph(commits));
-  const index = new Map(commits.map((c, i) => [c.hash, i]));
-  selected = new Set(before.flatMap((h) => (index.has(h) ? [index.get(h)!] : [])));
-  anchor = index.get(anchorHash) ?? -1;
-  lead = index.get(leadHash) ?? -1;
-  stopped = msg.stopped;
-  if (!keepNotice) refusal = undefined;
-  keepNotice = false;
-  const list = existing ?? build(root);
-  // Every list-level change for a filter lands here, with the rows, so a filter change repaints once.
-  listFiltered = filtered();
-  renderNotice(root);
-  list.querySelector<HTMLElement>('.spacer')!.style.height = `${commits.length * ROW_HEIGHT}px`;
   renderRows(list);
   fitColumns(list); // the graph gap may have appeared or gone
-  // Same commits still selected: the pane already shows them. Otherwise point it at what's left (or clear it).
-  if (selected.size !== before.length || !existing || wasRenamed) showSelection();
+  const info = root.querySelector<HTMLElement>('.info')!;
+  if (changed(info, v.pane)) renderPane(info, v.pane);
+  const files = root.querySelector<HTMLElement>('.files')!;
+  if (changed(files, v.files)) renderFiles(files, v.files);
+  if (v.editor && changed(document.body, v.editor)) showEditor(v.editor.details);
 }
 
-/** Above the list: a refused revert/cherry-pick's reason, and the stopped-sequence banner with Continue and Abort. */
-function renderNotice(root: HTMLElement): void {
-  const el = root.querySelector<HTMLElement>('.notice');
-  if (!el) return;
-  el.replaceChildren(...(refusal ? [cell('banner banner-error refusal', refusal)] : []));
-  if (!stopped) return;
-  const op = stopped.op === 'revert' ? 'Revert' : 'Cherry-pick';
-  const banner = cell('banner sequencer-banner', `${op} stopped at ${stopped.at.slice(0, 8)}: resolve the conflicts, then Continue or Abort`);
-  for (const [label, type] of [['Continue', 'sequencerContinue'], ['Abort', 'sequencerAbort']] as const) {
+/** Above the list: a refused operation's reason, and the stopped-sequence banner with Continue and Abort. */
+function renderNotice(el: HTMLElement, v: HistoryView): void {
+  el.replaceChildren(...(v.refusal ? [cell('banner banner-error refusal', v.refusal)] : []));
+  if (!v.stopped) return;
+  const op = v.stopped.op === 'revert' ? 'Revert' : 'Cherry-pick';
+  const banner = cell('banner sequencer-banner', `${op} stopped at ${v.stopped.at.slice(0, 8)}: resolve the conflicts, then Continue or Abort`);
+  for (const [label, type, intent] of [['Continue', 'sequencerContinue', 'continue'], ['Abort', 'sequencerAbort', 'abort']] as const) {
     const button = document.createElement('button');
     button.className = `banner-button ${type}`;
     button.textContent = label;
-    button.addEventListener('click', () => post({ type }));
+    button.addEventListener('click', () => act({ type: intent }));
     banner.append(button);
   }
   el.append(banner);
@@ -777,22 +547,17 @@ function fitColumns(list: HTMLElement): void {
   const subject = header.querySelector<HTMLElement>('.head-subject')!;
   main.classList.remove('hide-author', 'hide-date');
   for (const col of ['author', 'date'] as const) {
-    if (layout.hidden?.includes(col)) continue; // already hidden by choice: narrowing hides the next ticked one
+    if (view().layout.hidden?.includes(col)) continue; // already hidden by choice: narrowing hides the next ticked one
     if (subject.getBoundingClientRect().width < SUBJECT_MIN) main.classList.add(`hide-${col}`);
   }
 }
 
 /** The header above the list: Subject, then Author, Date and Hash, each with a draggable left border (double-click resets). */
-function listHeader(main: HTMLElement, list: HTMLElement): HTMLElement {
+function listHeader(): HTMLElement {
   const header = document.createElement('div');
   header.className = 'list-header';
   const subject = cell('head-subject', 'Subject');
   header.append(cell('head-graph', ''), subject);
-  const apply = (col: Exclude<Column, 'graph'>) => {
-    const w = layout.columns?.[col];
-    if (w) main.style.setProperty(`--col-${col}`, `${w}px`);
-    else main.style.removeProperty(`--col-${col}`);
-  };
   for (const [col, label] of [['author', 'Author'], ['date', 'Date'], ['hash', 'Hash']] as const) {
     const head = document.createElement('div');
     head.className = `head-${col}`;
@@ -800,26 +565,23 @@ function listHeader(main: HTMLElement, list: HTMLElement): HTMLElement {
       // The border sits mid-gap, 6px left of the column. Right of the column is fixed, so the subject gives or takes what the column does; it keeps SUBJECT_MIN.
       const box = head.getBoundingClientRect();
       const max = box.width + subject.getBoundingClientRect().width - SUBJECT_MIN;
-      (layout.columns ??= {})[col] = Math.round(Math.max(COLUMN_MIN, Math.min(max, box.right - e.clientX - 6)));
-      apply(col);
-      fitColumns(list);
-    }, save);
+      const width = Math.round(Math.max(COLUMN_MIN, Math.min(max, box.right - e.clientX - 6)));
+      act({ type: 'layout', layout: { columns: { ...view().layout.columns, [col]: width } } });
+    });
     border.className = 'col-border';
     border.title = 'Drag to resize; double-click to reset';
     border.addEventListener('dblclick', () => {
-      delete layout.columns?.[col];
-      apply(col);
-      fitColumns(list);
-      save();
+      const columns = { ...view().layout.columns };
+      delete columns[col];
+      act({ type: 'layout', layout: { columns } });
     });
     head.append(cell('head-label', label), border);
     header.append(head);
-    apply(col);
   }
   return header;
 }
 
-/** Builds the list, the refresh button and the details pane. */
+/** Builds the list, the toolbar and the details pane. */
 function build(root: HTMLElement): HTMLElement {
   const list = document.createElement('div');
   list.className = 'commits';
@@ -833,39 +595,34 @@ function build(root: HTMLElement): HTMLElement {
   rows.className = 'rows';
   list.append(spacer, rows);
   list.addEventListener('scroll', () => renderRows(list));
+  const rowAt = (e: Event) => (e.target as HTMLElement).closest<HTMLElement>('.row');
   list.addEventListener('click', (e) => {
-    const row = (e.target as HTMLElement).closest<HTMLElement>('.row');
-    if (row) select(list, Number(row.dataset.index), e.shiftKey ? 'extend' : e.ctrlKey || e.metaKey ? 'toggle' : 'plain');
+    const row = rowAt(e);
+    if (row) act({ type: 'select', index: Number(row.dataset.index), shift: e.shiftKey, meta: e.ctrlKey || e.metaKey });
   });
   list.addEventListener('contextmenu', (e) => {
-    const row = (e.target as HTMLElement).closest<HTMLElement>('.row');
+    const row = rowAt(e);
     if (!row) return;
     e.preventDefault();
-    const i = Number(row.dataset.index);
-    if (!selected.has(i)) select(list, i);
+    act({ type: 'menu', index: Number(row.dataset.index) });
     showMenu(list, e.clientX, e.clientY);
   });
   list.addEventListener('keydown', (e) => {
-    if (e.key.toLowerCase() === 'c' && (e.ctrlKey || e.metaKey) && selected.size) {
+    if (e.key.toLowerCase() === 'c' && (e.ctrlKey || e.metaKey) && view().selected.size) {
       e.preventDefault();
-      post(copyMessage());
+      act({ type: 'command', command: 'copy' });
       return;
     }
-    if (e.key === 'F2') {
+    const command = e.key === 'F2' ? 'edit' : e.key === 'ArrowLeft' ? 'child' : e.key === 'ArrowRight' ? 'parent' : undefined;
+    if (command) {
       e.preventDefault();
-      if (canEdit()) editMessage();
-      return;
-    }
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.preventDefault();
-      if (e.key === 'ArrowLeft') goChild(list);
-      else goParent(list);
+      act({ type: 'command', command });
       return;
     }
     const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
     if (!step) return;
     e.preventDefault();
-    select(list, lead < 0 ? 0 : lead + step, e.shiftKey && lead >= 0 ? 'extend' : 'plain');
+    act({ type: 'move', step, shift: e.shiftKey });
   });
   const pane = document.createElement('div');
   pane.className = 'details';
@@ -873,37 +630,32 @@ function build(root: HTMLElement): HTMLElement {
   info.className = 'info';
   const files = document.createElement('div');
   files.className = 'files';
-  if (layout.paneWidth) pane.style.width = `${layout.paneWidth}px`;
-  if (layout.filesHeight) files.style.height = `${layout.filesHeight}px`;
   // Files on top, details below; CSS max-width/max-height keep a saved size inside a smaller window.
   pane.append(files, splitter('horizontal', (e) => {
-    layout.filesHeight = Math.max(40, Math.round(e.clientY - pane.getBoundingClientRect().top));
-    files.style.height = `${layout.filesHeight}px`;
-  }, save), info);
+    act({ type: 'layout', layout: { filesHeight: Math.max(40, Math.round(e.clientY - pane.getBoundingClientRect().top)) } });
+  }), info);
   const toolbar = document.createElement('div');
   toolbar.className = 'toolbar';
   const button = document.createElement('button');
   button.className = 'refresh';
   button.textContent = '↻ Refresh';
   button.title = 'Reload the history';
-  button.addEventListener('click', refresh);
+  button.addEventListener('click', () => act({ type: 'refresh' }));
   toolbar.append(searchBox(), branchDropdown(), userDropdown(), button, columnChooser());
   const main = document.createElement('div');
   main.className = 'main';
   const notice = document.createElement('div');
   notice.className = 'notice';
-  main.append(toolbar, notice, listHeader(main, list), list);
-  applyColumns(main);
+  main.append(toolbar, notice, listHeader(), list);
   new ResizeObserver(() => fitColumns(list)).observe(list);
   root.replaceChildren(main, splitter('vertical', (e) => {
-    layout.paneWidth = Math.max(150, Math.round(root.getBoundingClientRect().right - e.clientX));
-    pane.style.width = `${layout.paneWidth}px`;
-  }, save), pane);
+    act({ type: 'layout', layout: { paneWidth: Math.max(150, Math.round(root.getBoundingClientRect().right - e.clientX)) } });
+  }), pane);
   return list;
 }
 
-/** A draggable bar: calls move while the pointer drags it, done when released. */
-function splitter(orientation: 'vertical' | 'horizontal', move: (e: PointerEvent) => void, done: () => void): HTMLElement {
+/** A draggable bar: calls move while the pointer drags it. */
+function splitter(orientation: 'vertical' | 'horizontal', move: (e: PointerEvent) => void): HTMLElement {
   const el = document.createElement('div');
   el.className = `splitter splitter-${orientation}`;
   el.setAttribute('role', 'separator');
@@ -913,17 +665,14 @@ function splitter(orientation: 'vertical' | 'horizontal', move: (e: PointerEvent
     e.preventDefault();
     el.setPointerCapture(e.pointerId);
     el.addEventListener('pointermove', move);
-    el.addEventListener('pointerup', () => {
-      el.removeEventListener('pointermove', move);
-      done();
-    }, { once: true });
+    el.addEventListener('pointerup', () => el.removeEventListener('pointermove', move), { once: true });
   });
   return el;
 }
 
 const app = document.getElementById('app');
 if (app) {
-  window.addEventListener('message', (e: MessageEvent<ToWebview>) => render(app, e.data));
+  window.addEventListener('message', (e: MessageEvent<ToWebview>) => dispatch(model.receive(e.data)));
   window.addEventListener('mousedown', (e) => {
     if (!(e.target as HTMLElement).closest('.menu')) hideMenu();
     const open = (e.target as HTMLElement).closest('.dropdown');
@@ -938,5 +687,5 @@ if (app) {
     const list = app.querySelector<HTMLElement>('.commits');
     if (list) renderRows(list);
   });
-  load(0, PAGE);
+  act({ type: 'refresh' }); // the first page
 }

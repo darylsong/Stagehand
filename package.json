@@ -149,7 +149,7 @@
     "build:webview": "esbuild src/webview/main.ts --bundle --format=iife --outdir=out/webview && cp src/webview/index.html out/webview/",
     "lint": "eslint src",
     "typecheck": "tsc -p . --noEmit && tsc -p src/webview --noEmit",
-    "test:unit": "vitest run --dir src/core",
+    "test:unit": "vitest run --dir src",
     "test:webview": "npm run build:webview && playwright test",
     "test:integration": "npm run compile && vscode-test",
     "verify": "npm run typecheck && npm run lint && npm run test:unit && npm run test:webview && npm run test:integration"
