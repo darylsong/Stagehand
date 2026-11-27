@@ -919,7 +919,8 @@ test('a stopped revert shows a banner with Continue and Abort; it follows each f
   const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
   const send = (m: ToWebview) => toWebview(p, m);
   const banner = p.locator('.sequencer-banner');
-  await send({ type: 'commits', skip: 0, commits, stopped: { op: 'revert', at: commits[3]!.hash } });
+  // As the extension sends it: a snapshot.
+  await send({ type: 'snapshot', commits, refs: [], authors: { authors: [] }, appliedFilter: {}, stopped: { op: 'revert', at: commits[3]!.hash } });
   await expect(banner).toContainText(`Revert stopped at ${commits[3]!.hash.slice(0, 8)}: resolve the conflicts, then Continue or Abort`);
   await expect(banner.locator('button')).toHaveText(['Continue', 'Abort']);
   await p.screenshot({ path: 'test-results/screenshots/revert-banner.png' });
@@ -1724,13 +1725,18 @@ test.describe('branch filter', () => {
     p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
   const send = toWebview;
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
-  const reply = (p: import('@playwright/test').Page, seq: number) => send(p, { type: 'commits', skip: 0, limit: 1000, seq, commits: linear });
+  type Snapshot = Extract<ToWebview, { type: 'snapshot' }>;
+  // A first page as the extension sends it: by default it applies the filter of the request it answers unchanged.
+  const reply = async (p: import('@playwright/test').Page, seq: number, more: Partial<Snapshot> = {}) => send(p, {
+    type: 'snapshot', limit: 1000, seq, commits: linear, refs, authors: { authors: [] },
+    appliedFilter: (await loads(p)).filter((l) => l.seq === seq).at(-1)?.filter ?? {}, ...more,
+  });
+  const stored = (p: import('@playwright/test').Page) => p.evaluate(() => JSON.parse(sessionStorage.getItem('state') ?? '{}').filter);
 
   test('lists refs, narrows as you type, ticks branches into the filter, labels the button and ✕ clears it', async ({ page: p }) => {
     await p.setViewportSize({ width: 1000, height: 500 });
     await setup(p);
     await reply(p, 1);
-    await send(p, { type: 'refs', refs });
     const button = p.locator('.branch-filter .dropdown-button');
     const clear = p.locator('.branch-filter .dropdown-clear');
     await expect(button).toHaveText('Branch');
@@ -1778,38 +1784,53 @@ test.describe('branch filter', () => {
   test('combines with text search in one filter; Clear filters resets the button', async ({ page: p }) => {
     await setup(p);
     await reply(p, 1);
-    await send(p, { type: 'refs', refs });
     await p.locator('.branch-filter .dropdown-button').click();
     await p.locator('.branch-filter .popover-item input').nth(1).check();
     await p.locator('input.search').fill('Fix');
     await p.locator('input.search').press('Enter');
     expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/heads/feature'], text: 'Fix' });
-    await send(p, { type: 'commits', skip: 0, limit: 1000, seq: 3, commits: [] });
+    await reply(p, 3, { commits: [] });
     await p.locator('.clear-filters').click();
     expect((await loads(p)).at(-1)!.filter).toBeUndefined();
     await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch');
   });
 
-  test('a saved branch that no longer exists is dropped when refs arrive, keeping the rest', async ({ page: p }) => {
+  test('a saved branch that no longer exists: one request; the snapshot\'s applied filter relabels the button and is stored', async ({ page: p }) => {
     await setup(p, { filter: { branches: ['refs/heads/gone', 'refs/heads/main'] } });
     expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { branches: ['refs/heads/gone', 'refs/heads/main'] } }]);
-    await reply(p, 1);
-    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: 2 selected');
-    await send(p, { type: 'refs', refs });
-    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: main');
-    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { branches: ['refs/heads/main'] } });
-    await reply(p, 2);
+    await reply(p, 1, { appliedFilter: { branches: ['refs/heads/main'] } });
     await expect(p.locator('.row')).toHaveCount(25);
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: main');
     await expect(p.locator('.message')).toHaveCount(0); // no error state
+    expect(await stored(p)).toEqual({ branches: ['refs/heads/main'] });
+    expect(await loads(p)).toHaveLength(1); // no second request
+    await p.screenshot({ path: 'test-results/screenshots/010-snapshot.png' });
     // Saved: a reload starts with just main.
     await reloadKeepingState(p);
     expect((await loads(p))[0]!.filter).toEqual({ branches: ['refs/heads/main'] });
 
     // All saved branches gone: the filter is off.
-    await reply(p, 1);
-    await send(p, { type: 'refs', refs: [HEAD] });
+    await reply(p, 1, { refs: [HEAD], appliedFilter: {} });
     await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch');
-    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
+    expect(await stored(p)).toEqual({});
+    expect(await loads(p)).toHaveLength(1);
+  });
+
+  test('a stale snapshot (older seq) changes nothing', async ({ page: p }) => {
+    await setup(p);
+    await reply(p, 1);
+    await p.locator('.branch-filter .dropdown-button').click();
+    await p.locator('.branch-filter .popover-item').filter({ hasText: /^main$/ }).locator('input').check();
+    expect((await loads(p)).at(-1)!.seq).toBe(2);
+    await reply(p, 1, { commits: linear.slice(0, 3), refs: [HEAD], appliedFilter: {}, stopped: { op: 'revert', at: linear[0]!.hash } });
+    await settled(p);
+    await expect(p.locator('.row')).toHaveCount(25);
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: main');
+    await expect(p.locator('.branch-filter .popover-item')).toHaveCount(5);
+    await expect(p.locator('.sequencer-banner')).toHaveCount(0);
+    expect(await stored(p)).toEqual({ branches: ['refs/heads/main'] });
+    await reply(p, 2, { commits: linear.slice(0, 5) });
+    await expect(p.locator('.row')).toHaveCount(5);
   });
 });
 
@@ -1834,14 +1855,18 @@ test.describe('user filter', () => {
     p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
   const send = toWebview;
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
-  const reply = (p: import('@playwright/test').Page, seq: number) => send(p, { type: 'commits', skip: 0, limit: 1000, seq, commits: linear });
+  type Snapshot = Extract<ToWebview, { type: 'snapshot' }>;
+  // A first page as the extension sends it: by default it applies the filter of the request it answers unchanged.
+  const reply = async (p: import('@playwright/test').Page, seq: number, more: Partial<Snapshot> = {}) => send(p, {
+    type: 'snapshot', limit: 1000, seq, commits: linear, refs: [HEAD, branch('main')], authors,
+    appliedFilter: (await loads(p)).filter((l) => l.seq === seq).at(-1)?.filter ?? {}, ...more,
+  });
+  const stored = (p: import('@playwright/test').Page) => p.evaluate(() => JSON.parse(sessionStorage.getItem('state') ?? '{}').filter);
 
   test('lists me first, narrows, ticks authors into the filter, keeps the graph, labels the button and ✕ clears it', async ({ page: p }) => {
     await p.setViewportSize({ width: 1000, height: 500 });
     await setup(p);
     await reply(p, 1);
-    await send(p, { type: 'refs', refs: [HEAD, branch('main')] });
-    await send(p, { type: 'authors', ...authors });
     const button = p.locator('.user-filter .dropdown-button');
     const clear = p.locator('.user-filter .dropdown-clear');
     await expect(button).toHaveText('User');
@@ -1890,8 +1915,6 @@ test.describe('user filter', () => {
   test('combines with the branch and text filters in one filter', async ({ page: p }) => {
     await setup(p);
     await reply(p, 1);
-    await send(p, { type: 'refs', refs: [HEAD, branch('main')] });
-    await send(p, { type: 'authors', ...authors });
     await p.locator('.branch-filter .dropdown-button').click();
     await p.locator('.branch-filter .popover-item input').nth(1).check();
     await p.locator('.user-filter .dropdown-button').click();
@@ -1901,26 +1924,23 @@ test.describe('user filter', () => {
     expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/heads/main'], authors: ['Ann'], text: 'Fix' });
   });
 
-  test('a saved author no longer in the history is dropped when authors arrive; the graph shows from the start', async ({ page: p }) => {
+  test('a saved author no longer in the history: one request; the snapshot\'s applied filter relabels the button and is stored', async ({ page: p }) => {
     await setup(p, { filter: { authors: ['Gone', 'Ann'] } });
     expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { authors: ['Gone', 'Ann'] } }]);
-    await reply(p, 1);
+    await reply(p, 1, { appliedFilter: { authors: ['Ann'] } });
     await expect(p.locator('.row')).toHaveCount(25);
     await expect(p.locator('.graph').first()).toBeVisible();
-    await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: 2 selected');
-    await send(p, { type: 'authors', ...authors });
     await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: Ann');
-    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { authors: ['Ann'] } });
+    expect(await stored(p)).toEqual({ authors: ['Ann'] });
+    expect(await loads(p)).toHaveLength(1); // no second request
     await reloadKeepingState(p);
     expect((await loads(p))[0]!.filter).toEqual({ authors: ['Ann'] });
 
-    // me is kept even with no commits of mine yet; others gone turn the filter off.
-    await reply(p, 1);
-    await send(p, { type: 'authors', me: 'Ann', authors: [] });
-    await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: me');
-    await send(p, { type: 'authors', authors: [] });
+    // Every saved author gone: the filter is off.
+    await reply(p, 1, { authors: { authors: [] }, appliedFilter: {} });
     await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User');
-    expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
+    expect(await stored(p)).toEqual({});
+    expect(await loads(p)).toHaveLength(1);
   });
 });
 
@@ -2068,7 +2088,6 @@ test.describe('one-step filter repaint', () => {
   };
   const lastLoad = (p: import('@playwright/test').Page) =>
     p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits').at(-1)) as Promise<Msg>;
-  const send = toWebview;
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
   /** What the list shows: row subjects, whether the graph column shows, the header's graph gap and the empty state. */
   type View = { rows: string[]; graph: boolean; gap: number; empty: string };
@@ -2082,9 +2101,15 @@ test.describe('one-step filter repaint', () => {
     };
   };
   const view = (p: import('@playwright/test').Page) => p.evaluate(`(${viewJs})()`) as Promise<View>;
-  /** Hands the reply to the message handler synchronously and reads the list straight after: everything changed in that one handler. */
+  /**
+   * Hands the reply (a snapshot applying its request's filter, with the dropdowns' choices) to the message handler synchronously
+   * and reads the list straight after: everything changed in that one handler.
+   */
   const replyThenView = (p: import('@playwright/test').Page, seq: number, c: Commit[]) => p.evaluate(`(() => {
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'commits', skip: 0, limit: 1000, seq: ${seq}, commits: ${JSON.stringify(c)} } }));
+    const appliedFilter = window.posted.filter((m) => m.type === 'loadCommits' && m.seq === ${seq}).at(-1)?.filter ?? {};
+    const refs = ${JSON.stringify([HEAD, branch('main')])};
+    const authors = { me: 'Test', authors: ['Alice', 'Bob'] };
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'snapshot', limit: 1000, seq: ${seq}, commits: ${JSON.stringify(c)}, refs, authors, appliedFilter } }));
     return (${viewJs})();
   })()`) as Promise<View>;
   const sub = (c: Commit[]) => c.map((x) => x.subject);
@@ -2118,7 +2143,6 @@ test.describe('one-step filter repaint', () => {
     expect(await replyThenView(p, 4, linear)).toEqual(full);
 
     // User: ticking an author.
-    await send(p, { type: 'authors', me: 'Test', authors: ['Alice', 'Bob'] });
     await p.locator('.user-filter .dropdown-button').click();
     await p.locator('.user-filter .popover-item').filter({ hasText: /^Alice$/ }).locator('input').check();
     expect((await lastLoad(p)).filter).toEqual({ authors: ['Alice'] });
@@ -2132,7 +2156,6 @@ test.describe('one-step filter repaint', () => {
     expect(await replyThenView(p, 6, linear)).toEqual(full);
 
     // Branch: the graph stays, the rows change with the reply.
-    await send(p, { type: 'refs', refs: [HEAD, branch('main')] });
     await p.locator('.branch-filter .dropdown-button').click();
     await p.locator('.branch-filter .popover-item').filter({ hasText: /^main$/ }).locator('input').check();
     expect((await lastLoad(p)).filter).toEqual({ branches: ['refs/heads/main'] });

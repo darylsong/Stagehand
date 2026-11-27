@@ -134,20 +134,35 @@ suite('webview message handling', () => {
     assert.strictEqual(bad.length, 4);
   });
 
-  test('loadCommits replies with the workspace repo commits', async () => {
+  test('a first-page loadCommits replies with one snapshot: commits, refs, authors and the applied filter', async () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
-    assert.strictEqual(replies.length, 3);
-    assert.deepStrictEqual(replies[1], { type: 'refs', refs: [{ kind: 'head', name: 'HEAD', full: 'HEAD' }, { kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch' }] }); // a first page also sends the refs
-    assert.deepStrictEqual((replies[2] as { type: string; authors: string[] }).authors, ['t']); // and the authors
-    assert.strictEqual((replies[2] as { type: string }).type, 'authors');
-    const reply = replies[0] as { type: string; skip: number; limit: number; commits: Commit[] };
-    assert.strictEqual(reply.type, 'commits');
-    assert.strictEqual(reply.skip, 0);
+    assert.strictEqual(replies.length, 1);
+    const reply = replies[0] as Extract<ToWebview, { type: 'snapshot' }>;
+    assert.strictEqual(reply.type, 'snapshot');
+    assert.strictEqual(reply.seq, 1);
     assert.strictEqual(reply.limit, 1000); // the webview tells "end of history" from a reply shorter than its limit
+    assert.deepStrictEqual(reply.refs, [{ kind: 'head', name: 'HEAD', full: 'HEAD' }, { kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch' }]);
+    assert.deepStrictEqual(reply.authors.authors, ['t']);
+    assert.deepStrictEqual(reply.appliedFilter, {});
+    assert.strictEqual(reply.stopped, undefined);
     assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['modify', 'init']);
     // Labels and the HEAD marker reach the webview as structured refs: the tip carries the current branch.
     assert.deepStrictEqual(reply.commits.map((c) => c.refs), [[{ kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch', current: true }], []]);
+  });
+
+  test('a saved branch that is gone: one snapshot with appliedFilter {} and every commit; a later page replies with commits', async () => {
+    const replies: ToWebview[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { branches: ['refs/heads/gone'] } }, (r) => replies.push(r));
+    assert.strictEqual(replies.length, 1);
+    const snap = replies[0] as Extract<ToWebview, { type: 'snapshot' }>;
+    assert.strictEqual(snap.type, 'snapshot');
+    assert.strictEqual(snap.seq, 2);
+    assert.deepStrictEqual(snap.appliedFilter, {});
+    assert.deepStrictEqual(snap.commits.map((c) => c.subject), ['modify', 'init']);
+    const later: ToWebview[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 1000, limit: 1000, seq: 3 }, (r) => later.push(r));
+    assert.deepStrictEqual(later, [{ type: 'commits', skip: 1000, limit: 1000, seq: 3, commits: [] }]);
   });
 
   test('loadCommits includes commits reachable only from a remote-tracking branch or only from a tag', async () => {
@@ -204,7 +219,7 @@ suite('webview message handling', () => {
   test('in the integration repo, loadCommits through the real command reports no error', async () => {
     const replies: { type: string }[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
-    assert.deepStrictEqual(replies.map((r) => r.type), ['commits', 'refs', 'authors']);
+    assert.deepStrictEqual(replies.map((r) => r.type), ['snapshot']);
   });
 
   test('stagehand.history.refs lists the branches; loadCommits with a branch filter returns exactly git rev-list <branch>', async () => {
@@ -698,9 +713,9 @@ suite('refresh when the repository changes', function () {
     assert.deepStrictEqual(posted.find((m) => m.type === 'refresh'), { type: 'refresh', external: true });
     // The webview answers refresh with loadCommits; the reply starts with the new commit.
     await receive({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 });
-    await until('the commits reply', () => posted.some((m) => m.type === 'commits'));
-    const reply = posted.find((m) => m.type === 'commits');
-    assert.strictEqual(reply?.type === 'commits' && reply.commits[0]!.subject, 'view refresh commit');
+    await until('the snapshot reply', () => posted.some((m) => m.type === 'snapshot'));
+    const reply = posted.find((m) => m.type === 'snapshot');
+    assert.strictEqual(reply?.type === 'snapshot' && reply.commits[0]!.subject, 'view refresh commit');
   });
 });
 
@@ -734,7 +749,7 @@ suite('revert and cherry-pick', () => {
   };
   const stopped = async () => {
     const [reply] = await replies({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 });
-    return reply?.type === 'commits' ? reply.stopped : undefined;
+    return reply?.type === 'snapshot' ? reply.stopped : undefined;
   };
   const stoppedAt = async () => (await stopped())?.at;
 

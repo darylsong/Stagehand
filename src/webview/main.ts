@@ -115,8 +115,8 @@ let renamed: { from: string; to: string } | undefined; // an edited commit's new
 let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
 let listFiltered = false; // the shown list answers a filtered request (its empty state says so)
 let seq = 0; // the latest loadCommits request; replies to older ones are dropped
-let refs: Ref[] = []; // the Branch dropdown's choices, from the last refs reply
-let authors: { me?: string; authors: string[] } = { authors: [] }; // the User dropdown's choices, from the last authors reply
+let refs: Ref[] = []; // the Branch dropdown's choices, from the last snapshot
+let authors: { me?: string; authors: string[] } = { authors: [] }; // the User dropdown's choices, from the last snapshot
 
 const atHead = (c: Commit) => c.refs.some((r) => r.kind === 'head' || r.current);
 
@@ -688,29 +688,21 @@ export function render(root: HTMLElement, msg: ToWebview): void {
     refresh();
     return;
   }
-  if (msg.type === 'refs') {
-    refs = msg.refs;
-    // A saved branch that no longer exists is dropped silently.
-    const branches = layout.filter?.branches;
-    const kept = branches?.filter((b) => refs.some((r) => r.full === b));
-    if (branches && kept!.length < branches.length) setFilter('branches', kept!);
-    else updateDropdowns();
-    return;
-  }
-  if (msg.type === 'authors') {
-    authors = msg;
-    // A saved author no longer in the history is dropped silently (me stays: it's listed even before my first commit).
-    const saved = layout.filter?.authors;
-    const kept = saved?.filter((a) => a === msg.me || msg.authors.includes(a));
-    if (saved && kept!.length < saved.length) setFilter('authors', kept!);
-    else updateDropdowns();
-    return;
-  }
   if (msg.seq !== undefined && msg.seq < seq) return; // a reply to a request since replaced (e.g. an older search)
+  if (msg.type === 'snapshot') {
+    refs = msg.refs;
+    authors = msg.authors;
+    // The filter as core applied it: saved branches and authors that no longer exist are dropped, without a second request.
+    if (filtered()) {
+      layout.filter = msg.appliedFilter;
+      save();
+    }
+    updateDropdowns();
+  }
   loading = false;
   done = msg.commits.length < (msg.limit ?? PAGE);
   const existing = root.querySelector<HTMLElement>('.commits');
-  if (msg.skip > 0) {
+  if (msg.type === 'commits' && msg.skip > 0) {
     // Next page: append if it continues the list we have; drop anything else (e.g. a page for an old list).
     if (!existing || msg.skip !== commits.length) return;
     commits = commits.concat(msg.commits);

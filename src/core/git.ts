@@ -193,6 +193,26 @@ export async function listCommits(cwd: string, { skip = 0, limit = 1000, filter 
   }
 }
 
+export interface HistorySnapshot { commits: Commit[]; stopped?: SequencerState; refs: Ref[]; authors: { me?: string; authors: string[] }; appliedFilter: LogFilter }
+
+/**
+ * A first page in one value: the commits, a stopped revert/cherry-pick, the Branch and User dropdowns' choices, and `appliedFilter`:
+ * `filter` without branches not in listRefs and authors not in listAuthors (`me` counts), empty fields omitted. The commits use it. Throws GitError.
+ */
+export async function historySnapshot(cwd: string, { limit = 1000, filter = {} as LogFilter } = {}): Promise<HistorySnapshot> {
+  const [refs, authors] = await Promise.all([listRefs(cwd), listAuthors(cwd)]);
+  const known = new Set(refs.map((r) => r.full));
+  const people = new Set([...authors.authors, ...(authors.me ? [authors.me] : [])]);
+  const appliedFilter: LogFilter = {};
+  if (filter.text) appliedFilter.text = filter.text;
+  const branches = filter.branches?.filter((b) => known.has(b));
+  if (branches?.length) appliedFilter.branches = branches;
+  const kept = filter.authors?.filter((a) => people.has(a));
+  if (kept?.length) appliedFilter.authors = kept;
+  const [commits, stopped] = await Promise.all([listCommits(cwd, { limit, filter: appliedFilter }), sequencerState(cwd)]);
+  return { commits, ...(stopped ? { stopped } : {}), refs, authors, appliedFilter };
+}
+
 /**
  * For filtered lists: maps a commit's real parents to its nearest visible ancestors. A visible parent is a solid edge; a hidden
  * one is walked through hidden ancestors to the visible commits it reaches, each a broken edge. Parent order is kept, duplicates

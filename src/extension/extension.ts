@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, errText, type ChangedFile, type Combined, type Commit, type CommitDetails, type ErrorKind, type LogFilter, type Ref, type SequencerState,
+  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, historySnapshot, type HistorySnapshot, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, errText, type ChangedFile, type Combined, type Commit, type CommitDetails, type ErrorKind, type LogFilter,
 } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 
@@ -151,17 +151,13 @@ export async function handleMessage(
   const refuse = (err: unknown) => post({ type: 'refusal', message: errText(err) });
   try {
     if (msg.type === 'loadCommits') {
-      const { skip, limit } = msg;
-      const commits = (await run('stagehand.history.loadCommits', { skip, limit, filter: msg.filter }) ?? []) as Commit[];
-      // A first page (load or refresh) also carries a stopped revert/cherry-pick ({op, at}), for the banner.
-      const stopped = skip === 0 ? await run('stagehand.history.sequencerState') as SequencerState | undefined : undefined;
-      // seq: echoed so the webview can drop replies to requests it has since replaced.
-      post({ type: 'commits', skip, limit, seq: msg.seq, commits, ...(stopped ? { stopped } : {}) });
-      // A first page also refreshes the Branch dropdown's refs (and drops saved branches that are gone).
+      const { skip, limit, filter, seq } = msg; // seq: echoed so the webview can drop replies to requests it has since replaced
       if (skip === 0) {
-        post({ type: 'refs', refs: (await run('stagehand.history.refs') ?? []) as Ref[] });
-        // likewise for User
-        post({ type: 'authors', ...((await run('stagehand.history.authors') ?? { authors: [] }) as { me?: string; authors: string[] }) });
+        // A first page (load, refresh, filter change): commits, banner state, dropdowns and the filter as applied, in one message.
+        post({ type: 'snapshot', seq, limit, ...(await run('stagehand.history.snapshot', { limit, filter }) as HistorySnapshot) });
+      } else {
+        const commits = (await run('stagehand.history.loadCommits', { skip, limit, filter }) ?? []) as Commit[];
+        post({ type: 'commits', skip, limit, seq, commits });
       }
     } else if (msg.type === 'commitDetails') {
       // Failures stay in the details pane.
@@ -310,6 +306,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('stagehand.history.loadCommits', ({ skip = 0, limit = 1000, filter = {} as LogFilter } = {}) =>
       listCommits(repoDir(), { skip, limit, filter }),
     ),
+    vscode.commands.registerCommand('stagehand.history.snapshot', ({ limit = 1000, filter = {} as LogFilter } = {}) =>
+      historySnapshot(repoDir(), { limit, filter })),
     vscode.commands.registerCommand('stagehand.history.refs', () => listRefs(repoDir())),
     vscode.commands.registerCommand('stagehand.history.authors', () => listAuthors(repoDir())),
     vscode.commands.registerCommand('stagehand.history.commitDetails', (hash: string) => commitDetails(repoDir(), hash)),
