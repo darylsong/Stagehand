@@ -303,29 +303,27 @@ export function createHistoryModel(stored: Layout) {
         renamed = { from: msg.hash, to: msg.newHash };
         return [refresh()];
     }
-    if (msg.seq !== undefined && msg.seq < seq) return []; // a reply to a request since replaced (e.g. an older search)
+    if (msg.seq < seq) return []; // a reply to a request since replaced (e.g. an older search)
+    loading = false;
+    done = msg.commits.length < msg.limit;
     if (msg.type === 'snapshot') {
       refs = msg.refs;
       authors = msg.authors;
       // The filter as core applied it: saved branches and authors that no longer exist are dropped, without a second request.
       if (filtered()) layout = { ...layout, filter: msg.appliedFilter };
+      return firstPage(msg.commits, msg.stopped);
     }
-    loading = false;
-    done = msg.commits.length < (msg.limit ?? PAGE);
-    if (msg.type === 'commits' && msg.skip > 0) {
-      // Next page: append if it continues the list we have; drop anything else (e.g. a page for an old list).
-      if (!ready || msg.skip !== commits.length) return [];
-      commits = commits.concat(msg.commits);
-      const g = graph(msg.commits, lanes);
-      graphRows = graphRows.concat(g.rows);
-      lanes = g.state;
-      if (!seeking) return [];
-      const i = commits.findIndex((c) => c.hash === seeking);
-      if (i >= 0) return select(i);
-      if (done) seeking = undefined;
-      return seeking ? [loadMore()] : [];
-    }
-    return firstPage(msg.commits, msg.stopped);
+    // Next page: append if it continues the list we have; drop anything else (e.g. a page for an old list).
+    if (!ready || msg.skip !== commits.length) return [];
+    commits = commits.concat(msg.commits);
+    const g = graph(msg.commits, lanes);
+    graphRows = graphRows.concat(g.rows);
+    lanes = g.state;
+    if (!seeking) return [];
+    const i = commits.findIndex((c) => c.hash === seeking);
+    if (i >= 0) return select(i);
+    if (done) seeking = undefined;
+    return seeking ? [loadMore()] : [];
   }
 
   /** A refresh (or any first page): keep the selected commits that are still listed, by hash; an edited commit under its new hash. */

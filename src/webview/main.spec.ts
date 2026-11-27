@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import type { ChangedFile, Commit, ErrorKind, Ref } from '../core/git';
+import type { ChangedFile, Commit, ErrorKind, LogFilter, Ref } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 
 const page = pathToFileURL(resolve('out/webview/index.html')).href;
@@ -23,6 +23,21 @@ const commits: Commit[] = Array.from({ length: 25 }, (_, i) => ({
   refs: [],
 }));
 
+type Snapshot = Extract<ToWebview, { type: 'snapshot' }>;
+/** Default seq for replies: newer than any request a test makes, so never dropped as stale. */
+const FRESH = 1e9;
+/** A first page, as the extension sends it. */
+const snapshot = (c: Commit[], more: Partial<Snapshot> = {}): Snapshot =>
+  ({ type: 'snapshot', seq: FRESH, limit: 1000, commits: c, refs: [], authors: { authors: [] }, appliedFilter: {}, ...more });
+
+type Load = Extract<ToExtension, { type: 'loadCommits' }>;
+/** The loadCommits requests the webview posted to the fake VS Code (`window.posted`). */
+const loads = async (p: import('@playwright/test').Page) =>
+  (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted)).filter((m): m is Load => m.type === 'loadCommits');
+
+/** The filter request `seq` asked for: what the extension applies when no branch or author in it is gone. */
+const requested = async (p: import('@playwright/test').Page, seq: number) => (await loads(p)).filter((l) => l.seq === seq).at(-1)?.filter ?? {};
+
 /** Posts a message to the webview, as the extension would. */
 const toWebview = (p: import('@playwright/test').Page, msg: ToWebview) => p.evaluate((m) => window.postMessage(m, '*'), msg);
 /** Waits two frames, so ResizeObserver callbacks (the column hiding) have run. */
@@ -30,7 +45,7 @@ const settled = (p: import('@playwright/test').Page) => p.evaluate(() => new Pro
 
 test('renders a page of commits', async ({ page: p }) => {
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const rows = p.locator('.row');
   await expect(rows).toHaveCount(25);
   const first = rows.first();
@@ -57,6 +72,7 @@ test('a snapshot renders the list, graph, labels and toolbar; a click shows the 
   await expect(p.locator('.details .message-body')).toHaveText('The body.');
   await expect(p.locator('.details .file .path')).toHaveText(['a.ts']);
   await p.screenshot({ path: 'test-results/screenshots/011-history.png' });
+  await p.screenshot({ path: 'test-results/screenshots/013-history.png' });
 });
 
 test('inside VS Code it asks for the first page once on load', async ({ page: p }) => {
@@ -66,7 +82,7 @@ test('inside VS Code it asks for the first page once on load', async ({ page: p 
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   await expect(p.locator('.row')).toHaveCount(25);
   const posted = await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
   expect(posted).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }]);
@@ -82,7 +98,7 @@ test('rows show branch and tag labels as icons + the first name, and mark the HE
     ][i]!,
   }));
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits: labelled });
+  await toWebview(p, snapshot(labelled));
   const rows = p.locator('.row');
   const kinds = (i: number) => rows.nth(i).locator('.ref').evaluateAll((els) => els.map((e) => e.getAttribute('class')));
   expect(await kinds(0)).toEqual(['ref ref-head', 'ref ref-branch', 'ref ref-remote']); // the current branch gets the HEAD marker
@@ -117,7 +133,7 @@ test.describe('fixed clock, en-US, UTC', () => {
     await p.goto(page);
     const dated = ['2026-11-26T14:21:00Z', '2026-11-25T16:54:00Z', '2026-11-24T18:20:00Z', '2025-01-02T09:05:00Z']
       .map((d, i) => ({ ...commits[i]!, authorDate: d }));
-    await toWebview(p, { type: 'commits', skip: 0, commits: dated });
+    await toWebview(p, snapshot(dated));
     const dates = p.locator('.date');
     await expect(dates.nth(0)).toHaveText(/^Today 2:21\sPM$/);
     await expect(dates.nth(1)).toHaveText(/^Yesterday 4:54\sPM$/);
@@ -136,7 +152,7 @@ test('narrow widths: columns line up, labels never cover the subject, author hid
     parents: i === 4 ? ['a', 'b'] : [],
   }));
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits: mixed });
+  await toWebview(p, snapshot(mixed));
   const lefts = (sel: string) => p.locator(`.row ${sel}`).evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
   const visible = (sel: string) => p.locator(`.row ${sel}`).first().isVisible();
   for (const width of [1200, 800, 600, 420]) {
@@ -174,7 +190,7 @@ test('narrow widths: columns line up, labels never cover the subject, author hid
 
 test('the hash column has a fixed width and the standalone page has neutral colours', async ({ page: p }) => {
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const hash = await p.locator('.hash').first().evaluate((e) => {
     const s = getComputedStyle(e);
     return { shrink: s.flexShrink, grow: s.flexGrow, width: s.width };
@@ -197,7 +213,7 @@ test('click selects a row, Down moves the selection, and the pane shows the post
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.slice(1));
   const rows = p.locator('.row');
 
@@ -259,7 +275,7 @@ test.describe('details pane, en-US, UTC', () => {
     });
     await p.goto(page);
     const labelled = commits.map((c, i) => (i === 1 ? { ...c, refs: [current('main'), remote('origin/main'), tag('v1.0')] } : c));
-    await toWebview(p, { type: 'commits', skip: 0, commits: labelled });
+    await toWebview(p, snapshot(labelled));
     const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
     const send = (m: ToWebview) => toWebview(p, m);
     const rows = p.locator('.row');
@@ -328,7 +344,7 @@ test('the selected commit lists its changed files with status letters, rename ar
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   await p.locator('.row').nth(2).click();
   const posted = await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
   expect(posted).toContainEqual({ type: 'changedFiles', hash: commits[2]!.hash });
@@ -362,7 +378,7 @@ test('click opens a preview diff, double click pins it, Enter opens the focused 
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   await p.locator('.row').nth(1).click();
   const hash = commits[1]!.hash;
   const files: ChangedFile[] = [
@@ -408,7 +424,7 @@ test('Ctrl-click toggles, Shift-click selects a range, Shift+Down extends; the p
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const rows = p.locator('.row');
   const selectedIndices = () => p.locator('.row.selected').evaluateAll((els) => els.map((e) => Number((e as HTMLElement).dataset.index)));
   const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
@@ -465,7 +481,7 @@ test('Ctrl-click toggles, Shift-click selects a range, Shift+Down extends; the p
 test('combined results show the non-contiguous banner, the different-branches banner, and no banner for a gap of 0', async ({ page: p }) => {
   await p.setViewportSize({ width: 900, height: 400 });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const rows = p.locator('.row');
   await rows.nth(1).click();
   await rows.nth(4).click({ modifiers: ['ControlOrMeta'] });
@@ -501,7 +517,7 @@ const states: { kind: ErrorKind; message: string }[] = [
 for (const state of states) {
   test(`the ${state.kind} state replaces the list with its message`, async ({ page: p }) => {
     await p.goto(page);
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     await expect(p.locator('.row')).toHaveCount(25);
     await toWebview(p, { type: 'error', ...state });
     await expect(p.locator('.row')).toHaveCount(0);
@@ -518,7 +534,7 @@ test('right-click on a row offers Checkout, which posts checkout(hash); double-c
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
   const checkouts = async () => (await posted()).filter((m) => m.type === 'checkout');
   const rows = p.locator('.row');
@@ -565,37 +581,34 @@ test('a 50k-commit history renders only the visible rows and pages in more at th
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  // Build the fixture in the page: `count` commits starting at index `skip`.
-  const postPage = (skip: number, count: number) => p.evaluate(([skip, count]) => {
-    const commits = Array.from({ length: count }, (_, k) => {
-      const i = skip + k;
-      return {
-        hash: i.toString(16).padStart(8, '0').padEnd(40, 'a'), parents: [], subject: `Commit ${i}`, authorName: 'Alice',
-        authorEmail: 'a@example.com', authorDate: '2024-01-01T00:00:00Z', refs: [],
-      };
-    });
-    window.postMessage({ type: 'commits', skip, commits }, '*');
-  }, [skip, count] as const);
-  const loads = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits'));
+  // Build the fixture in the page (50k commits): the first page, answering seq 1.
+  const postFirstPage = (count: number) => p.evaluate((count) => {
+    const commits = Array.from({ length: count }, (_, i) => ({
+      hash: i.toString(16).padStart(8, '0').padEnd(40, 'a'), parents: [], subject: `Commit ${i}`, authorName: 'Alice',
+      authorEmail: 'a@example.com', authorDate: '2024-01-01T00:00:00Z', refs: [],
+    }));
+    const first: ToWebview = { type: 'snapshot', seq: 1, limit: 1000, commits, refs: [], authors: { authors: [] }, appliedFilter: {} };
+    window.postMessage(first, '*');
+  }, count);
   const scrollTo = (top: number | 'bottom') => p.locator('.commits').evaluate((el, top) => {
     el.scrollTop = top === 'bottom' ? el.scrollHeight : top;
   }, top);
   const row = (i: number) => p.locator(`.row[data-index="${i}"]`);
 
-  await postPage(0, 50_000);
+  await postFirstPage(50_000);
   await expect(row(0).locator('.subject')).toHaveText('Commit 0');
   expect(await p.locator('.row').count()).toBeLessThan(200);
 
   await scrollTo(25_000 * 22);
   await expect(row(25_000)).toBeInViewport();
   expect(await p.locator('.row').count()).toBeLessThan(200);
-  expect(await loads()).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }]);
+  expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }]);
   await p.screenshot({ path: 'test-results/screenshots/mid-scroll.png' });
 
   // Near the end the next page is asked for (in-flight, append and end of log: historyModel.test.ts).
   await scrollTo('bottom');
   await expect(row(49_999)).toBeInViewport();
-  await expect.poll(loads).toEqual([
+  await expect.poll(() => loads(p)).toEqual([
     { type: 'loadCommits', skip: 0, limit: 1000, seq: 1 },
     { type: 'loadCommits', skip: 50_000, limit: 1000, seq: 2 },
   ]);
@@ -609,7 +622,7 @@ test('a refresh keeps the selected commits that still exist and the pane on them
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  const postPage = (c: Commit[]) => toWebview(p, { type: 'commits', skip: 0, limit: 1000, commits: c });
+  const postPage = (c: Commit[]) => toWebview(p, snapshot(c));
   const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
   const clearPosted = () => p.evaluate(() => { (window as unknown as { posted: ToExtension[] }).posted = []; });
   await postPage(commits);
@@ -641,7 +654,7 @@ test('changed files show as a tree: folders expanded, chains merged, counts, col
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   await p.locator('.row').nth(1).click();
   const hash = commits[1]!.hash;
   const files: ChangedFile[] = [
@@ -705,7 +718,7 @@ test('files sit above the details; splitters resize the pane and the files, and 
   });
   await p.goto(page);
   const load = async () => {
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     await p.locator('.row').nth(1).click();
     await toWebview(p, { type: 'details', details: { ...commits[1]!, message: 'Commit number 1\n\nbody' } });
     await toWebview(p, { type: 'changedFiles', hash: commits[1]!.hash, files: [{ status: 'M', path: 'src/a.txt', binary: false }] });
@@ -775,8 +788,8 @@ test('the graph: each row draws its lines and node as inline SVG, colours follow
     ({ cx: e.getAttribute('cx'), head: e.classList.contains('node-head'), fill: e.getAttribute('fill'), stroke: e.getAttribute('stroke'), paint: getComputedStyle(e).fill })));
 
   // Two pages: the feature line crosses the boundary in the same lane and colour.
-  await toWebview(p, { type: 'commits', skip: 0, limit: 2, commits: history.slice(0, 2) });
-  await toWebview(p, { type: 'commits', skip: 2, limit: 2, commits: history.slice(2) });
+  await toWebview(p, snapshot(history.slice(0, 2), { limit: 2 }));
+  await toWebview(p, { type: 'commits', skip: 2, limit: 2, seq: FRESH, commits: history.slice(2) });
   await expect(p.locator('.row')).toHaveCount(4);
   expect(await drawn()).toEqual(expected);
   const n = await nodes();
@@ -789,7 +802,7 @@ test('the graph: each row draws its lines and node as inline SVG, colours follow
 
   // A refresh with a new commit on top recomputes the graph: the old rows draw exactly as before.
   const top = at(4, 'c', ['m'], 'New on main', [current('main')]);
-  await toWebview(p, { type: 'commits', skip: 0, limit: 1000, commits: [top, { ...history[0]!, refs: [] }, ...history.slice(1)] });
+  await toWebview(p, snapshot([top, { ...history[0]!, refs: [] }, ...history.slice(1)]));
   await expect(p.locator('.row')).toHaveCount(5);
   expect((await drawn()).slice(1)).toEqual([[['M6 0L6 11', blue], ...expected[0]!], ...expected.slice(1)]);
   expect((await nodes()).map((x) => x.head)).toEqual([true, false, false, false, false]);
@@ -803,7 +816,7 @@ test('the graph: each row draws its lines and node as inline SVG, colours follow
     at(4, '5', ['6'], 'On main'),
     at(5, '6', [], 'Root'),
   ];
-  await toWebview(p, { type: 'commits', skip: 0, limit: 1000, commits: wide });
+  await toWebview(p, snapshot(wide));
   await expect(p.locator('.row').first().locator('.subject')).toHaveText('Octopus merge');
   await p.screenshot({ path: 'test-results/screenshots/graph.png' });
 });
@@ -816,7 +829,7 @@ test('the menu offers Revert Commit / Revert N Commits, posting the selected has
   });
   await p.goto(page);
   const withMerge = commits.map((c, i) => (i === 4 ? { ...c, parents: [commits[5]!.hash, commits[9]!.hash] } : c));
-  await toWebview(p, { type: 'commits', skip: 0, commits: withMerge });
+  await toWebview(p, snapshot(withMerge));
   const reverts = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted)).filter((m) => m.type === 'revert');
   const rows = p.locator('.row');
   const revertItem = p.locator('.menu .menu-item', { hasText: /^Revert/ });
@@ -862,7 +875,7 @@ test('a stopped revert shows a banner with Continue and Abort; it follows each f
   const send = (m: ToWebview) => toWebview(p, m);
   const banner = p.locator('.sequencer-banner');
   // As the extension sends it: a snapshot.
-  await send({ type: 'snapshot', commits, refs: [], authors: { authors: [] }, appliedFilter: {}, stopped: { op: 'revert', at: commits[3]!.hash } });
+  await send(snapshot(commits, { stopped: { op: 'revert', at: commits[3]!.hash } }));
   await expect(banner).toContainText(`Revert stopped at ${commits[3]!.hash.slice(0, 8)}: resolve the conflicts, then Continue or Abort`);
   await expect(banner.locator('button')).toHaveText(['Continue', 'Abort']);
   await p.screenshot({ path: 'test-results/screenshots/revert-banner.png' });
@@ -877,7 +890,7 @@ test('a stopped revert shows a banner with Continue and Abort; it follows each f
 
   // The next first-page reply decides: no `stopped` (resolved elsewhere) clears both.
   await send({ type: 'refresh' });
-  await send({ type: 'commits', skip: 0, limit: 1000, commits });
+  await send(snapshot(commits));
   await expect(banner).toHaveCount(0);
   await expect(p.locator('.refusal')).toHaveCount(0);
   await send({ type: 'refusal', message: "Can't revert: 01abcdef isn't in the current branch" });
@@ -887,12 +900,12 @@ test('a stopped revert shows a banner with Continue and Abort; it follows each f
 test('after a revert the refresh keeps the selection though the reverts push it down', async ({ page: p }) => {
   await p.goto(page);
   const send = (m: ToWebview) => toWebview(p, m);
-  await send({ type: 'commits', skip: 0, commits });
+  await send(snapshot(commits));
   await p.locator('.row').nth(1).click();
   await p.locator('.row').nth(2).click({ modifiers: ['Shift'] });
   const reverts = [0, 1].map((i) => ({ ...commits[0]!, hash: `ee${i}${'0'.repeat(37)}`, subject: `Revert "${i}"` }));
   await send({ type: 'refresh' });
-  await send({ type: 'commits', skip: 0, limit: 1000, commits: [...reverts, ...commits] });
+  await send(snapshot([...reverts, ...commits]));
   await expect(p.locator('.row.selected .hash')).toHaveText([commits[1]!.hash.slice(0, 8), commits[2]!.hash.slice(0, 8)]);
 });
 
@@ -903,7 +916,7 @@ test('menu in Rider order with separators; Copy Revision Number and Cmd/Ctrl+C p
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const copies = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted)).filter((m) => m.type === 'copyRevision');
   const rows = p.locator('.row');
   const menu = p.locator('.menu');
@@ -935,7 +948,7 @@ test('Compare with Local is enabled for one commit and posts its hash; disabled 
     w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
   });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const compares = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted)).filter((m) => m.type === 'compareWithLocal');
   const rows = p.locator('.row');
   const item = p.locator('.menu').getByText('Compare with Local');
@@ -964,7 +977,7 @@ test('the menu offers Cherry-Pick / Cherry-Pick N Commits after Copy, posting th
   await p.goto(page);
   const send = (m: ToWebview) => toWebview(p, m);
   const withMerge = commits.map((c, i) => (i === 4 ? { ...c, parents: [commits[5]!.hash, commits[9]!.hash] } : c));
-  await send({ type: 'commits', skip: 0, commits: withMerge });
+  await send(snapshot(withMerge));
   const picks = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted)).filter((m) => m.type === 'cherryPick');
   const rows = p.locator('.row');
   const pickItem = p.locator('.menu .menu-item', { hasText: /^Cherry-Pick/ });
@@ -988,7 +1001,7 @@ test('the menu offers Cherry-Pick / Cherry-Pick N Commits after Copy, posting th
   // The extension answers with refresh; the reload has the picked commits on top and keeps the selection.
   const picked = [0, 1, 2].map((i) => ({ ...commits[0]!, hash: `cc${i}${'0'.repeat(37)}`, subject: `picked ${i}` }));
   await send({ type: 'refresh' });
-  await send({ type: 'commits', skip: 0, limit: 1000, commits: [...picked, ...withMerge] });
+  await send(snapshot([...picked, ...withMerge]));
   await expect(p.locator('.row.selected .hash')).toHaveText([1, 2, 3].map((i) => commits[i]!.hash.slice(0, 8)));
 
   // A merge in the selection disables it; clicking posts nothing.
@@ -1015,7 +1028,7 @@ test('the banner names the stopped operation (revert or cherry-pick); Continue/A
   const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
   const send = (m: ToWebview) => toWebview(p, m);
   const banner = p.locator('.sequencer-banner');
-  await send({ type: 'commits', skip: 0, commits, stopped: { op: 'cherry-pick', at: commits[2]!.hash } });
+  await send(snapshot(commits, { stopped: { op: 'cherry-pick', at: commits[2]!.hash } }));
   await expect(banner).toContainText(`Cherry-pick stopped at ${commits[2]!.hash.slice(0, 8)}: resolve the conflicts, then Continue or Abort`);
   await p.screenshot({ path: 'test-results/screenshots/cherry-pick-banner.png' });
   await banner.getByText('Continue').click();
@@ -1024,7 +1037,7 @@ test('the banner names the stopped operation (revert or cherry-pick); Continue/A
   await send({ type: 'refusal', message: 'Commit or stash your changes before cherry-picking' });
   await expect(p.locator('.refusal')).toHaveText('Commit or stash your changes before cherry-picking');
 
-  await send({ type: 'commits', skip: 0, commits, stopped: { op: 'revert', at: commits[5]!.hash } });
+  await send(snapshot(commits, { stopped: { op: 'revert', at: commits[5]!.hash } }));
   await expect(banner).toContainText(`Revert stopped at ${commits[5]!.hash.slice(0, 8)}:`);
   await expect(p.locator('.refusal')).toHaveCount(0);
 });
@@ -1045,7 +1058,7 @@ test('Edit Commit Message… (menu and F2) for one commit in HEAD; the dialog pr
     refs: i === 1 ? [current('main')] : [],
     parents: i === 3 ? [commits[4]!.hash, commits[10]!.hash] : i === 11 ? [commits[13]!.hash] : i < 24 ? [commits[i + 1]!.hash] : [],
   }));
-  await send({ type: 'commits', skip: 0, commits: history });
+  await send(snapshot(history));
   const rows = p.locator('.row');
   const item = p.locator('.menu').getByText('Edit Commit Message…');
   const dialog = p.locator('.edit-dialog');
@@ -1112,7 +1125,7 @@ test('New Branch… / New Tag… are enabled for one commit and post its hash; d
   });
   await p.goto(page);
   const send = (m: ToWebview) => toWebview(p, m);
-  await send({ type: 'commits', skip: 0, commits });
+  await send(snapshot(commits));
   const posted = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted))
     .filter((m) => m.type === 'newBranch' || m.type === 'newTag');
   const rows = p.locator('.row');
@@ -1142,10 +1155,10 @@ test('New Branch… / New Tag… are enabled for one commit and post its hash; d
   const error = p.locator('.refusal');
   await send({ type: 'refusal', message: 'error: Your local changes would be overwritten by checkout' });
   await send({ type: 'refresh', external: true });
-  await send({ type: 'commits', skip: 0, limit: 1000, commits });
+  await send(snapshot(commits));
   await expect(error).toHaveText('error: Your local changes would be overwritten by checkout');
   await send({ type: 'refresh' });
-  await send({ type: 'commits', skip: 0, limit: 1000, commits });
+  await send(snapshot(commits));
   await expect(error).toHaveCount(0);
 });
 
@@ -1158,7 +1171,7 @@ test('Reset Current Branch to Here… is enabled for one commit (any commit) and
   await p.goto(page);
   const send = (m: ToWebview) => toWebview(p, m);
   // HEAD on row 0; row 2 is not reachable from it (fixture commits have no parents): still enabled.
-  await send({ type: 'commits', skip: 0, commits: commits.map((c, i) => (i === 0 ? { ...c, refs: [current('main')] } : c)) });
+  await send(snapshot(commits.map((c, i) => (i === 0 ? { ...c, refs: [current('main')] } : c))));
   const posted = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted))
     .filter((m) => m.type === 'reset');
   const rows = p.locator('.row');
@@ -1185,7 +1198,7 @@ test('Reset Current Branch to Here… is enabled for one commit (any commit) and
   await send({ type: 'refusal', message: 'error: Entry \'f.txt\' not uptodate. Cannot merge.' });
   await expect(p.locator('.refusal')).toHaveText("error: Entry 'f.txt' not uptodate. Cannot merge.");
   await send({ type: 'refresh' });
-  await send({ type: 'commits', skip: 0, limit: 1000, commits: commits.slice(2) });
+  await send(snapshot(commits.slice(2)));
   await expect(p.locator('.row.selected')).toHaveCount(1);
   await expect(rows.nth(0)).toHaveClass(/selected/);
 });
@@ -1214,7 +1227,7 @@ test('Undo Commit… is enabled on the HEAD row and posts its hash; disabled els
   };
 
   // Enablement (not HEAD, merge, root, several): historyModel.test.ts.
-  await send({ type: 'commits', skip: 0, commits: withHead(0) });
+  await send(snapshot(withHead(0)));
   expect(await undoOn(1)).toBe(false); // not HEAD
   await rows.nth(0).click();
   await rows.nth(0).click({ button: 'right' });
@@ -1235,7 +1248,7 @@ test.describe('resizable columns', () => {
     });
   });
   const load = async (p: import('@playwright/test').Page) => {
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     await expect(p.locator('.row').first()).toBeVisible();
   };
   const width = (p: import('@playwright/test').Page, sel: string) => p.locator(sel).evaluate((e) => e.getBoundingClientRect().width);
@@ -1344,7 +1357,7 @@ test.describe('resizable columns', () => {
 test('the vertical splitter is drawn above the horizontal one where their grab margins overlap', async ({ page: p }) => {
   await p.setViewportSize({ width: 1000, height: 500 });
   await p.goto(page);
-  await toWebview(p, { type: 'commits', skip: 0, commits });
+  await toWebview(p, snapshot(commits));
   const h = (await p.locator('.splitter-horizontal').boundingBox())!;
   const v = (await p.locator('.splitter-vertical').boundingBox())!;
   // The horizontal splitter's left end lies within the vertical one's 5px grab strip.
@@ -1362,7 +1375,7 @@ test('Go to Child / Parent Commit (menu and ←/→): first parent of a merge, n
   const h = (i: number) => commits[i]!.hash;
   const parents = [[h(4)], [h(3), h(2)], [h(4)], [h(4)], [h(5)], []];
   const graphed = commits.slice(0, 6).map((c, i) => ({ ...c, parents: parents[i]! }));
-  await toWebview(p, { type: 'commits', skip: 0, commits: graphed });
+  await toWebview(p, snapshot(graphed));
   const rows = p.locator('.row');
   const menu = p.locator('.menu');
   const selectedIndex = () => p.locator('.row.selected').getAttribute('data-index');
@@ -1413,7 +1426,6 @@ test('Go to Child / Parent Commit (menu and ←/→): first parent of a merge, n
 });
 
 test.describe('text search', () => {
-  type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string } };
   const setup = async (p: import('@playwright/test').Page) => {
     await p.addInitScript(() => {
       // Fake VS Code: records posts; the webview state survives the reload like VS Code's does.
@@ -1428,10 +1440,8 @@ test.describe('text search', () => {
     await p.clock.install();
     await p.goto(page);
   };
-  const loads = (p: import('@playwright/test').Page) =>
-    p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
-  const reply = (p: import('@playwright/test').Page, seq: number | undefined, c: Commit[]) =>
-    toWebview(p, { type: 'commits', skip: 0, limit: 1000, seq, commits: c });
+  const reply = async (p: import('@playwright/test').Page, seq: number, c: Commit[]) =>
+    toWebview(p, snapshot(c, { seq, appliedFilter: await requested(p, seq) }));
   // A linear history, so every row draws a graph.
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
   const subjects = (p: import('@playwright/test').Page) => p.locator('.row .subject');
@@ -1523,7 +1533,6 @@ test.describe('text search', () => {
 });
 
 test.describe('branch filter', () => {
-  type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string; branches?: string[] } };
   const refs = [HEAD, branch('feature'), branch('main'), remote('origin/main'), remote('origin/release')];
   const setup = async (p: import('@playwright/test').Page, state?: unknown) => {
     await p.addInitScript((s) => {
@@ -1539,15 +1548,23 @@ test.describe('branch filter', () => {
     }, state);
     await p.goto(page);
   };
-  const loads = (p: import('@playwright/test').Page) =>
-    p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
   const send = toWebview;
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
-  type Snapshot = Extract<ToWebview, { type: 'snapshot' }>;
   // A first page as the extension sends it: by default it applies the filter of the request it answers unchanged.
   const reply = async (p: import('@playwright/test').Page, seq: number, more: Partial<Snapshot> = {}) => send(p, {
     type: 'snapshot', limit: 1000, seq, commits: linear, refs, authors: { authors: [] },
-    appliedFilter: (await loads(p)).filter((l) => l.seq === seq).at(-1)?.filter ?? {}, ...more,
+    appliedFilter: await requested(p, seq), ...more,
+  });
+
+  test('a snapshot for a saved branch filter shows the button, the rows and the graph', async ({ page: p }) => {
+    await p.setViewportSize({ width: 1000, height: 600 });
+    await setup(p, { filter: { branches: ['refs/heads/main'] } });
+    await reply(p, 1);
+    await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch: main');
+    await expect(p.locator('.branch-filter .dropdown-clear')).toBeVisible();
+    await expect(p.locator('.row')).toHaveCount(25);
+    await expect(p.locator('.row .graph').first()).toBeVisible();
+    await p.screenshot({ path: 'test-results/screenshots/010-snapshot.png' });
   });
 
   test('lists refs, narrows as you type, ticks branches into the filter, labels the button and ✕ clears it', async ({ page: p }) => {
@@ -1615,7 +1632,6 @@ test.describe('branch filter', () => {
 });
 
 test.describe('user filter', () => {
-  type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string; branches?: string[]; authors?: string[] } };
   const authors = { me: 'Test', authors: ['Ann', 'Annabel', 'bob', 'J. (Jay) Doe', 'Test'] };
   const setup = async (p: import('@playwright/test').Page, state?: unknown) => {
     await p.addInitScript((s) => {
@@ -1631,15 +1647,12 @@ test.describe('user filter', () => {
     }, state);
     await p.goto(page);
   };
-  const loads = (p: import('@playwright/test').Page) =>
-    p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits')) as Promise<Load[]>;
   const send = toWebview;
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
-  type Snapshot = Extract<ToWebview, { type: 'snapshot' }>;
   // A first page as the extension sends it: by default it applies the filter of the request it answers unchanged.
   const reply = async (p: import('@playwright/test').Page, seq: number, more: Partial<Snapshot> = {}) => send(p, {
     type: 'snapshot', limit: 1000, seq, commits: linear, refs: [HEAD, branch('main')], authors,
-    appliedFilter: (await loads(p)).filter((l) => l.seq === seq).at(-1)?.filter ?? {}, ...more,
+    appliedFilter: await requested(p, seq), ...more,
   });
 
   test('lists me first, narrows, ticks authors into the filter, keeps the graph, labels the button and ✕ clears it', async ({ page: p }) => {
@@ -1720,7 +1733,7 @@ test.describe('column chooser', () => {
   };
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
   const load = async (p: import('@playwright/test').Page) => {
-    await toWebview(p, { type: 'commits', skip: 0, commits: linear });
+    await toWebview(p, snapshot(linear));
     await expect(p.locator('.row').first()).toBeVisible();
     await settled(p);
   };
@@ -1832,7 +1845,6 @@ test.describe('column chooser', () => {
 });
 
 test.describe('one-step filter repaint', () => {
-  type Msg = Record<string, unknown>;
   const setup = async (p: import('@playwright/test').Page) => {
     await p.addInitScript(() => {
       const w = window as unknown as { posted: ToExtension[]; acquireVsCodeApi: unknown };
@@ -1847,12 +1859,13 @@ test.describe('one-step filter repaint', () => {
     await p.setViewportSize({ width: 1000, height: 500 });
     await p.goto(page);
   };
-  const lastLoad = (p: import('@playwright/test').Page) =>
-    p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted.filter((m) => m.type === 'loadCommits').at(-1)) as Promise<Msg>;
+  const lastLoad = async (p: import('@playwright/test').Page) => (await loads(p)).at(-1);
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
   /** What the list shows: row subjects, whether the graph column shows, the header's graph gap and the empty state. */
   type View = { rows: string[]; graph: boolean; gap: number; empty: string };
-  const viewJs = () => {
+  /** Reads the list; with a reply, hands it to the message handler synchronously first, so everything it changed is in one handler. */
+  const view = (p: import('@playwright/test').Page, reply?: ToWebview): Promise<View> => p.evaluate((m) => {
+    if (m) window.dispatchEvent(new MessageEvent('message', { data: m }));
     const shown = (el: Element | null) => !!el && getComputedStyle(el).display !== 'none';
     return {
       rows: [...document.querySelectorAll('.row .subject')].map((e) => e.textContent ?? ''),
@@ -1860,19 +1873,12 @@ test.describe('one-step filter repaint', () => {
       gap: shown(document.querySelector('.head-graph')) ? document.querySelector('.head-graph')!.getBoundingClientRect().width : 0,
       empty: document.querySelector('.empty')?.textContent ?? '',
     };
-  };
-  const view = (p: import('@playwright/test').Page) => p.evaluate(`(${viewJs})()`) as Promise<View>;
-  /**
-   * Hands the reply (a snapshot applying its request's filter, with the dropdowns' choices) to the message handler synchronously
-   * and reads the list straight after: everything changed in that one handler.
-   */
-  const replyThenView = (p: import('@playwright/test').Page, seq: number, c: Commit[]) => p.evaluate(`(() => {
-    const appliedFilter = window.posted.filter((m) => m.type === 'loadCommits' && m.seq === ${seq}).at(-1)?.filter ?? {};
-    const refs = ${JSON.stringify([HEAD, branch('main')])};
-    const authors = { me: 'Test', authors: ['Alice', 'Bob'] };
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'snapshot', limit: 1000, seq: ${seq}, commits: ${JSON.stringify(c)}, refs, authors, appliedFilter } }));
-    return (${viewJs})();
-  })()`) as Promise<View>;
+  }, reply);
+  /** The reply to request `seq` (a snapshot applying its request's filter, with the dropdowns' choices), and the list straight after. */
+  const replyThenView = async (p: import('@playwright/test').Page, seq: number, c: Commit[]) => view(p, snapshot(c, {
+    seq, refs: [HEAD, branch('main')], authors: { me: 'Test', authors: ['Alice', 'Bob'] },
+    appliedFilter: await requested(p, seq),
+  }));
   const sub = (c: Commit[]) => c.map((x) => x.subject);
 
   test('search, User, Branch and Clear filters change nothing until the reply; the reply changes it all at once; late replies change nothing', async ({ page: p }) => {
@@ -1906,7 +1912,7 @@ test.describe('one-step filter repaint', () => {
     // User: ticking an author.
     await p.locator('.user-filter .dropdown-button').click();
     await p.locator('.user-filter .popover-item').filter({ hasText: /^Alice$/ }).locator('input').check();
-    expect((await lastLoad(p)).filter).toEqual({ authors: ['Alice'] });
+    expect((await lastLoad(p))?.filter).toEqual({ authors: ['Alice'] });
     expect(await view(p)).toEqual(full);
     const alice = linear.filter((c) => c.authorName === 'Alice');
     const aliceView = await replyThenView(p, 5, alice);
@@ -1919,7 +1925,7 @@ test.describe('one-step filter repaint', () => {
     // Branch: the graph stays, the rows change with the reply.
     await p.locator('.branch-filter .dropdown-button').click();
     await p.locator('.branch-filter .popover-item').filter({ hasText: /^main$/ }).locator('input').check();
-    expect((await lastLoad(p)).filter).toEqual({ branches: ['refs/heads/main'] });
+    expect((await lastLoad(p))?.filter).toEqual({ branches: ['refs/heads/main'] });
     expect(await view(p)).toEqual(full);
     const tail = linear.slice(3);
     const branchView = await replyThenView(p, 7, tail);
@@ -1962,8 +1968,8 @@ test.describe('graph for filtered results', () => {
     at(2, 'f', [['a', true]], 'F, hidden commits below'),
     at(3, 'a', [], 'A, no visible ancestor'),
   ];
-  const send = (p: import('@playwright/test').Page, c: Commit[]) =>
-    toWebview(p, { type: 'commits', skip: 0, limit: 1000, seq: 1, commits: c });
+  const send = (p: import('@playwright/test').Page, c: Commit[], appliedFilter: LogFilter) =>
+    toWebview(p, snapshot(c, { seq: 1, appliedFilter }));
   /** Per row, per path: [d, stroke, dashed]. */
   const drawn = (p: import('@playwright/test').Page) => p.locator('.row').evaluateAll((rows) => rows.map((r) =>
     [...r.querySelectorAll('.graph path')].map((e) => [e.getAttribute('d'), e.getAttribute('stroke'), e.hasAttribute('stroke-dasharray')])));
@@ -1973,7 +1979,7 @@ test.describe('graph for filtered results', () => {
     for (const filter of [{ text: 'hidden' }, { authors: ['Alice'] }, { text: 'x', authors: ['Alice'], branches: ['refs/heads/main'] }]) {
       await p.evaluate(() => sessionStorage.clear()).catch(() => {}); // nothing to clear before the first page
       await setup(p, { filter });
-      await send(p, filtered);
+      await send(p, filtered, filter);
       await expect(p.locator('.row')).toHaveCount(4);
       await expect(p.locator('input.search')).toHaveValue(filter.text ?? ''); // the filter is really on
       await expect(p.locator('.user-filter .dropdown-button')).toHaveText(filter.authors ? 'User: Alice' : 'User');
@@ -2007,8 +2013,14 @@ test.describe('error outcomes', () => {
       { type: 'sequencerError', message: 'x' } satisfies ToWebview,
       // @ts-expect-error a details error needs its hash
       { type: 'details', error: 'x' } satisfies ToWebview,
+      // @ts-expect-error commits is a later page: no stopped (that comes with the snapshot)
+      { type: 'commits', skip: 0, limit: 1000, seq: 1, commits: [], stopped: { op: 'revert', at: 'abc' } } satisfies ToWebview,
+      // @ts-expect-error a snapshot needs its seq
+      { type: 'snapshot', limit: 1000, commits: [], refs: [], authors: { authors: [] }, appliedFilter: {} } satisfies ToWebview,
+      // @ts-expect-error a commits page needs its seq and limit
+      { type: 'commits', skip: 1000, commits: [] } satisfies ToWebview,
     ];
-    expect(bad).toHaveLength(4);
+    expect(bad).toHaveLength(7);
   });
 
   test.use({ locale: 'en-US', timezoneId: 'UTC' });
@@ -2016,7 +2028,7 @@ test.describe('error outcomes', () => {
   test('a details or branches reply with an error shows it in the pane; the rows and toolbar stay', async ({ page: p }) => {
     await p.setViewportSize({ width: 1000, height: 400 });
     await p.goto(page);
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     const rows = p.locator('.row');
     const info = p.locator('.details .info');
     await rows.nth(1).click();
@@ -2043,18 +2055,18 @@ test.describe('error outcomes', () => {
 
   test('a refusal shows in the notice bar; a ref-watcher refresh keeps it, a plain refresh clears it', async ({ page: p }) => {
     await p.goto(page);
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     const notice = p.locator('.notice .refusal');
     await toWebview(p, { type: 'refusal', message: "Can't revert: 01abcdef isn't in the current branch" });
     await expect(notice).toHaveText("Can't revert: 01abcdef isn't in the current branch");
     await expect(p.locator('.row')).toHaveCount(25);
 
     await toWebview(p, { type: 'refresh', external: true });
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     await expect(notice).toHaveText("Can't revert: 01abcdef isn't in the current branch");
 
     await toWebview(p, { type: 'refresh' });
-    await toWebview(p, { type: 'commits', skip: 0, commits });
+    await toWebview(p, snapshot(commits));
     await expect(notice).toHaveCount(0);
     await expect(p.locator('.row')).toHaveCount(25);
   });

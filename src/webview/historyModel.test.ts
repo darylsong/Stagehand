@@ -10,10 +10,12 @@ const chain = (n: number, tail?: string): Commit[] => Array.from({ length: n }, 
   authorName: 'A', authorEmail: 'a@example.com', authorDate: '2024-01-01T00:00:00Z', refs: [],
 }));
 const main: Ref = { kind: 'branch', name: 'main', full: 'refs/heads/main', current: true };
-/** A first page; no seq unless given (never stale). */
+/** Default seq for replies: newer than any request a test makes, so never stale. */
+const FRESH = 1e9;
+/** A first page. */
 const snapshot = (commits: Commit[], more: Partial<Extract<ToWebview, { type: 'snapshot' }>> = {}): ToWebview =>
-  ({ type: 'snapshot', limit: 1000, commits, refs: [], authors: { authors: [] }, appliedFilter: {}, ...more });
-const page = (skip: number, commits: Commit[], limit = 1000): ToWebview => ({ type: 'commits', skip, limit, commits });
+  ({ type: 'snapshot', seq: FRESH, limit: 1000, commits, refs: [], authors: { authors: [] }, appliedFilter: {}, ...more });
+const page = (skip: number, commits: Commit[], limit = 1000): ToWebview => ({ type: 'commits', skip, limit, seq: FRESH, commits });
 
 /** A model that asked for its first page (seq 1), as main.ts does on load. */
 function started(stored: Layout = {}) {
@@ -42,6 +44,24 @@ describe('History list model', () => {
     // A page that doesn't continue the list is dropped.
     m.receive(page(5000, all.slice(0, 10)));
     expect(m.view().commits).toHaveLength(2010);
+  });
+
+  it('a commits page with skip 0 after a snapshot is dropped: only a snapshot starts the list', () => {
+    const m = started();
+    m.receive(snapshot(chain(25)));
+    m.receive(page(0, chain(3)));
+    expect(m.view().commits).toHaveLength(25);
+  });
+
+  it('a snapshot replaces the list and sets stopped', () => {
+    const m = started();
+    m.receive(snapshot(chain(25)));
+    m.receive(page(25, chain(5)));
+    const stopped = { op: 'revert', at: hash(1) } as const;
+    m.receive(snapshot(chain(3), { stopped }));
+    expect(m.view().commits.map((c) => c.hash)).toEqual(chain(3).map((c) => c.hash));
+    expect(m.view().graphRows).toHaveLength(3);
+    expect(m.view().stopped).toEqual(stopped);
   });
 
   it('a visible range near the end posts one loadCommits, not again while loading, and none after the end', () => {
@@ -75,7 +95,7 @@ describe('History list model', () => {
     m.receive(snapshot(chain(3), { seq: 3, appliedFilter: { text: 'b' } }));
     const before = m.view();
     m.receive(snapshot(chain(7), { seq: 2, refs: [main], appliedFilter: { text: 'a' }, stopped: { op: 'revert', at: hash(0) } }));
-    m.receive({ type: 'commits', skip: 0, seq: 2, commits: chain(9) });
+    m.receive({ type: 'commits', skip: 0, limit: 1000, seq: 2, commits: chain(9) });
     expect(m.view()).toMatchObject({ commits: before.commits, refs: [], stopped: undefined, filter: { text: 'b' } });
     expect(m.view().commits).toHaveLength(3);
   });

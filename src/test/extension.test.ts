@@ -140,8 +140,8 @@ suite('webview message handling', () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
     assert.strictEqual(replies.length, 1);
-    const reply = replies[0] as Extract<ToWebview, { type: 'snapshot' }>;
-    assert.strictEqual(reply.type, 'snapshot');
+    const reply = replies[0];
+    assert.ok(reply?.type === 'snapshot');
     assert.strictEqual(reply.seq, 1);
     assert.strictEqual(reply.limit, 1000); // the webview tells "end of history" from a reply shorter than its limit
     assert.deepStrictEqual(reply.refs, [{ kind: 'head', name: 'HEAD', full: 'HEAD' }, { kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch' }]);
@@ -157,14 +157,20 @@ suite('webview message handling', () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { branches: ['refs/heads/gone'] } }, (r) => replies.push(r));
     assert.strictEqual(replies.length, 1);
-    const snap = replies[0] as Extract<ToWebview, { type: 'snapshot' }>;
-    assert.strictEqual(snap.type, 'snapshot');
+    const snap = replies[0];
+    assert.ok(snap?.type === 'snapshot');
     assert.strictEqual(snap.seq, 2);
+    assert.strictEqual(snap.limit, 1000);
     assert.deepStrictEqual(snap.appliedFilter, {});
     assert.deepStrictEqual(snap.commits.map((c) => c.subject), ['modify', 'init']);
     const later: ToWebview[] = [];
     await handleMessage({ type: 'loadCommits', skip: 1000, limit: 1000, seq: 3 }, (r) => later.push(r));
     assert.deepStrictEqual(later, [{ type: 'commits', skip: 1000, limit: 1000, seq: 3, commits: [] }]);
+    const page = later[0];
+    assert.ok(page?.type === 'commits');
+    assert.strictEqual(page.seq, 3);
+    assert.strictEqual(page.limit, 1000);
+    assert.ok(!('stopped' in page));
   });
 
   test('loadCommits includes commits reachable only from a remote-tracking branch or only from a tag', async () => {
@@ -177,7 +183,9 @@ suite('webview message handling', () => {
     try {
       const replies: ToWebview[] = [];
       await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
-      const { commits } = replies[0] as { commits: Commit[] };
+      const reply = replies[0];
+      assert.ok(reply?.type === 'snapshot');
+      const { commits } = reply;
       const refsOf = (hash: string) => commits.find((c) => c.hash === hash)?.refs;
       assert.deepStrictEqual(refsOf(remoteOnly), [{ kind: 'remote', name: 'origin/integration-remote', full: 'refs/remotes/origin/integration-remote' }]);
       assert.deepStrictEqual(refsOf(tagOnly), [{ kind: 'tag', name: 'integration-tag-only', full: 'refs/tags/integration-tag-only' }]);
@@ -191,8 +199,11 @@ suite('webview message handling', () => {
   test('loadCommits with skip/limit replies with that page of the real log', async () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'loadCommits', skip: 1, limit: 1, seq: 1 }, (r) => replies.push(r));
-    const reply = replies[0] as { type: string; skip: number; commits: Commit[] };
+    const reply = replies[0];
+    assert.ok(reply?.type === 'commits');
     assert.strictEqual(reply.skip, 1);
+    assert.strictEqual(reply.seq, 1);
+    assert.strictEqual(reply.limit, 1);
     assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['init']);
   });
 
@@ -204,10 +215,12 @@ suite('webview message handling', () => {
       assert.deepStrictEqual(got.map((c) => c.hash), want, text);
     }
     assert.ok(all.some((c) => c.subject === 'modify'));
-    const replies: { seq?: number; commits: Commit[] }[] = [];
-    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 7, filter: { text: 'modify' } }, (r) => replies.push(r as { seq?: number; commits: Commit[] }));
-    assert.strictEqual(replies[0]!.seq, 7);
-    assert.deepStrictEqual(replies[0]!.commits.map((c) => c.subject), ['modify']);
+    const replies: ToWebview[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 7, filter: { text: 'modify' } }, (r) => replies.push(r));
+    const reply = replies[0];
+    assert.ok(reply?.type === 'snapshot');
+    assert.strictEqual(reply.seq, 7);
+    assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['modify']);
   });
 
   test('a failure replies with an error message', async () => {
@@ -310,8 +323,8 @@ suite('webview message handling', () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'commitDetails', hash: init!.hash }, (r) => replies.push(r));
     assert.strictEqual(replies.length, 1);
-    const reply = replies[0] as { type: string; details: CommitDetails };
-    assert.strictEqual(reply.type, 'details');
+    const reply = replies[0];
+    assert.ok(reply?.type === 'details' && 'details' in reply);
     assert.strictEqual(reply.details.hash, init!.hash);
     assert.strictEqual(reply.details.message, 'init');
   });
