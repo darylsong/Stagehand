@@ -1628,13 +1628,12 @@ test.describe('text search', () => {
     const box = p.locator('input.search');
     await box.fill('Commit number');
     await box.press('Enter');
-    await expect(p.locator('.graph').first()).toBeHidden();
-    await expect(p.locator('.head-graph')).toBeHidden();
     // Commit 2 is still listed, commit 5 isn't: only commit 2 stays selected.
     await reply(p, 2, [linear[1]!, linear[2]!, linear[3]!]);
     await expect(subjects(p)).toHaveText(['Commit number 1', 'Commit number 2', 'Commit number 3']);
     await expect(p.locator('.row.selected .subject')).toHaveText(['Commit number 2']);
     await expect(p.locator('.graph').first()).toBeHidden();
+    await expect(p.locator('.head-graph')).toBeHidden();
 
     await box.fill('Commit number 7');
     await box.press('Enter');
@@ -2029,5 +2028,108 @@ test.describe('column chooser', () => {
     const pop = (await p.locator('.column-chooser .popover').boundingBox())!;
     expect(pop.x).toBeGreaterThanOrEqual(0);
     await p.screenshot({ path: 'test-results/screenshots/005-column-chooser.png' });
+  });
+});
+
+test.describe('one-step filter repaint', () => {
+  type Msg = Record<string, unknown>;
+  const setup = async (p: import('@playwright/test').Page) => {
+    await p.addInitScript(() => {
+      const w = window as unknown as { posted: unknown[]; acquireVsCodeApi: unknown };
+      w.posted = [];
+      w.acquireVsCodeApi = () => ({
+        postMessage: (m: unknown) => w.posted.push(m),
+        getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? undefined,
+        setState: (s: unknown) => sessionStorage.setItem('state', JSON.stringify(s)),
+      });
+    });
+    await p.clock.install();
+    await p.setViewportSize({ width: 1000, height: 500 });
+    await p.goto(page);
+  };
+  const lastLoad = (p: import('@playwright/test').Page) =>
+    p.evaluate(() => (window as unknown as { posted: { type: string }[] }).posted.filter((m) => m.type === 'loadCommits').at(-1)) as Promise<Msg>;
+  const send = (p: import('@playwright/test').Page, msg: unknown) => p.evaluate((m) => window.postMessage(m, '*'), msg);
+  const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
+  /** What the list shows: row subjects, whether the graph column shows, the header's graph gap and the empty state. */
+  type View = { rows: string[]; graph: boolean; gap: number; empty: string };
+  const viewJs = () => {
+    const shown = (el: Element | null) => !!el && getComputedStyle(el).display !== 'none';
+    return {
+      rows: [...document.querySelectorAll('.row .subject')].map((e) => e.textContent ?? ''),
+      graph: shown(document.querySelector('.row .graph')),
+      gap: shown(document.querySelector('.head-graph')) ? document.querySelector('.head-graph')!.getBoundingClientRect().width : 0,
+      empty: document.querySelector('.empty')?.textContent ?? '',
+    };
+  };
+  const view = (p: import('@playwright/test').Page) => p.evaluate(`(${viewJs})()`) as Promise<View>;
+  /** Hands the reply to the message handler synchronously and reads the list straight after: everything changed in that one handler. */
+  const replyThenView = (p: import('@playwright/test').Page, seq: number, c: Commit[]) => p.evaluate(`(() => {
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'commits', skip: 0, limit: 1000, seq: ${seq}, commits: ${JSON.stringify(c)} } }));
+    return (${viewJs})();
+  })()`) as Promise<View>;
+  const sub = (c: Commit[]) => c.map((x) => x.subject);
+
+  test('search, User, Branch and Clear filters change nothing until the reply; the reply changes it all at once; late replies change nothing', async ({ page: p }) => {
+    await setup(p);
+    expect((await replyThenView(p, 1, linear)).graph).toBe(true);
+    const full = await view(p);
+    expect(full.rows).toEqual(sub(linear).slice(0, full.rows.length));
+    expect(full.gap).toBeGreaterThan(0);
+
+    // Search: after the 300 ms debounce the request is out, the list is untouched.
+    await p.locator('input.search').pressSequentially('number 1');
+    await p.clock.runFor(300);
+    expect(await lastLoad(p)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { text: 'number 1' } });
+    expect(await view(p)).toEqual(full);
+    await p.screenshot({ path: 'test-results/screenshots/006-filter-pending.png' });
+    const found = [linear[1]!, linear[10]!, linear[11]!];
+    expect(await replyThenView(p, 2, found)).toEqual({ rows: sub(found), graph: false, gap: 0, empty: '' });
+
+    // Clear filters (from the empty state).
+    await p.locator('input.search').fill('nothing');
+    await p.locator('input.search').press('Enter');
+    expect(await view(p)).toEqual({ rows: sub(found), graph: false, gap: 0, empty: '' }); // an empty reply's empty state waits for the reply too
+    const empty = await replyThenView(p, 3, []);
+    expect(empty).toEqual({ rows: [], graph: false, gap: 0, empty: 'No commits match the filters. Clear filters' });
+    await p.locator('.clear-filters').click();
+    expect(await lastLoad(p)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 4 });
+    await p.locator('.commits').dispatchEvent('scroll'); // a re-render before the reply keeps the empty state
+    expect(await view(p)).toEqual(empty);
+    expect(await replyThenView(p, 4, linear)).toEqual(full);
+
+    // User: ticking an author.
+    await send(p, { type: 'authors', me: 'Test', authors: ['Alice', 'Bob'] });
+    await p.locator('.user-filter .dropdown-button').click();
+    await p.locator('.user-filter .popover-item').filter({ hasText: /^Alice$/ }).locator('input').check();
+    expect((await lastLoad(p)).filter).toEqual({ authors: ['Alice'] });
+    expect(await view(p)).toEqual(full);
+    const alice = linear.filter((c) => c.authorName === 'Alice');
+    expect(await replyThenView(p, 5, alice)).toEqual({ rows: sub(alice).slice(0, full.rows.length), graph: false, gap: 0, empty: '' });
+    // ✕ brings the graph back with the reply, not before.
+    await p.locator('.user-filter .dropdown-clear').click();
+    expect(await view(p)).toMatchObject({ graph: false, gap: 0 });
+    expect(await replyThenView(p, 6, linear)).toEqual(full);
+
+    // Branch: the graph stays, the rows change with the reply.
+    await send(p, { type: 'refs', refs: ['HEAD', 'refs/heads/main'] });
+    await p.locator('.branch-filter .dropdown-button').click();
+    await p.locator('.branch-filter .popover-item').filter({ hasText: /^main$/ }).locator('input').check();
+    expect((await lastLoad(p)).filter).toEqual({ branches: ['refs/heads/main'] });
+    expect(await view(p)).toEqual(full);
+    const tail = linear.slice(3);
+    const branchView = await replyThenView(p, 7, tail);
+    expect(branchView).toMatchObject({ rows: sub(tail).slice(0, full.rows.length), graph: true, empty: '' });
+
+    // A late reply to an older request changes nothing.
+    await p.locator('input.search').fill('number 2');
+    await p.locator('input.search').press('Enter');
+    await p.locator('input.search').fill('number 3');
+    await p.locator('input.search').press('Enter');
+    const three = [linear[3]!];
+    const latest = await replyThenView(p, 9, three);
+    expect(latest).toMatchObject({ rows: sub(three), graph: false, gap: 0 });
+    expect(await replyThenView(p, 8, [linear[2]!, linear[20]!])).toEqual(latest);
+    expect(await replyThenView(p, 1, linear)).toEqual(latest);
   });
 });

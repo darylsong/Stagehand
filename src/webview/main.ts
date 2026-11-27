@@ -133,6 +133,7 @@ let details: CommitDetails | undefined; // the details last shown in the pane
 let editing: string | undefined; // the commit whose message dialog waits for its details
 let renamed: { from: string; to: string } | undefined; // an edited commit's new hash, for the next first page to select
 let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
+let listFiltered = false; // the shown list answers a filtered request (its empty state says so)
 let seq = 0; // the latest loadCommits request; replies to older ones are dropped
 let refs: string[] = []; // the Branch dropdown's choices, from the last refs reply
 let authors: { me?: string; authors: string[] } = { authors: [] }; // the User dropdown's choices, from the last authors reply
@@ -263,10 +264,9 @@ function setText(value: string): void {
 
 const noGraph = () => !!(layout.filter?.text || layout.filter?.authors?.length);
 
-/** Saves the filter and reloads from the first page; the reply keeps the selected commits still listed. */
+/** Saves the filter, relabels the toolbar and reloads from the first page. The list changes only when the reply arrives (one repaint). */
 function applyFilter(): void {
   save();
-  document.querySelector('.main')?.classList.toggle('no-graph', noGraph()); // a text- or user-filtered list's commits aren't connected; a branch filter keeps the graph
   updateDropdowns();
   load(0, PAGE);
 }
@@ -430,7 +430,7 @@ function renderRows(list: HTMLElement): void {
     row.append(graphCell(graphRows[i]!, head), title, cell('author', c.authorName), date, cell('hash', c.hash.slice(0, 8)));
     els.push(row);
   }
-  if (!commits.length && filtered() && !loading) {
+  if (!commits.length && listFiltered) {
     const link = Object.assign(document.createElement('button'), { className: 'clear-filters', textContent: 'Clear filters' });
     link.addEventListener('click', clearFilters);
     const empty = cell('empty', 'No commits match the filters. ');
@@ -760,9 +760,13 @@ export function render(root: HTMLElement, msg: Message): void {
   if (!keepNotice) sequencerError = undefined;
   keepNotice = false;
   const list = existing ?? build(root);
+  // Every list-level change for a filter lands here, with the rows, so a filter change repaints once.
+  listFiltered = filtered();
+  list.parentElement!.classList.toggle('no-graph', noGraph()); // a text- or user-filtered list's commits aren't connected; a branch filter keeps the graph
   renderNotice(root);
   list.querySelector<HTMLElement>('.spacer')!.style.height = `${commits.length * ROW_HEIGHT}px`;
   renderRows(list);
+  fitColumns(list); // the graph gap may have appeared or gone
   // Same commits still selected: the pane already shows them. Otherwise point it at what's left (or clear it).
   if (selected.size !== before.length || !existing || wasRenamed) showSelection();
 }
@@ -908,7 +912,7 @@ function build(root: HTMLElement): HTMLElement {
   button.addEventListener('click', refresh);
   toolbar.append(searchBox(), branchDropdown(), userDropdown(), button, columnChooser());
   const main = document.createElement('div');
-  main.className = noGraph() ? 'main no-graph' : 'main';
+  main.className = 'main';
   const notice = document.createElement('div');
   notice.className = 'notice';
   main.append(toolbar, notice, listHeader(main, list), list);
