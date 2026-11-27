@@ -525,6 +525,7 @@ test('right-click on a row offers Checkout, which posts checkout(hash); double-c
   await expect(rows.nth(2)).toHaveClass(/selected/);
   await expect(menu.locator('.menu-item')).toHaveText(['Copy Revision Number', 'Cherry-Pick', 'Checkout', 'Compare with Local', 'Reset Current Branch to Here…', 'Revert Commit', 'Undo Commit…', 'Edit Commit Message…', 'New Branch…', 'New Tag…', 'Go to Child Commit', 'Go to Parent Commit']);
   await p.screenshot({ path: 'test-results/screenshots/context-menu.png' });
+  await p.screenshot({ path: 'test-results/screenshots/012-menu.png' }); // unchanged by the operations table
   await menu.getByText('Checkout').click();
   await expect(menu).toHaveCount(0);
   expect(await checkouts()).toEqual([{ type: 'checkout', hash: commits[2]!.hash }]);

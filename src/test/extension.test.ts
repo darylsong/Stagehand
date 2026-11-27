@@ -4,10 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { ChangedFile, Commit, CommitDetails, Ref } from '../core/git';
+import type { ChangedFile, Commit, CommitDetails, Ref, ResetMode } from '../core/git';
 import { CHERRY_PICK_DIRTY, gitError, REVERT_DIRTY, STASH_KEPT } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
-import { askRefName, askResetMode, checkout, editCommitMessage, handleMessage, historyView, repoDir, undoCommit, watchRepo, webviewHtml } from '../extension/extension';
+import { handleMessage, historyView, repoDir, vscodePrompts, watchRepo, webviewHtml } from '../extension/extension';
+import { fakePrompts } from '../core/fakePrompts';
+import type { Prompts } from '../core/operations';
 
 // Workspace repo (.vscode-test.mjs): "init" adds file.txt ("old"), "modify" changes it to "new".
 const commitNamed = async (subject: string) =>
@@ -535,6 +537,26 @@ suite('webview HTML', () => {
 });
 
 // Runs last: moves HEAD around, then leaves the workspace repo on integration-branch again.
+/** Replaces `vscode.window[name]` while `body` runs. */
+async function stubbingWindow<T>(name: keyof typeof vscode.window, fake: unknown, body: () => PromiseLike<T>): Promise<T> {
+  const w = vscode.window as unknown as Record<string, unknown>;
+  const original = w[name];
+  w[name] = fake;
+  try {
+    return await body();
+  } finally {
+    w[name] = original;
+  }
+}
+
+/** handleMessage with a fake Prompts; returns the replies and the prompts asked. */
+async function withPrompts(msg: ToExtension, answers: Partial<Prompts> = {}) {
+  const { prompts, calls } = fakePrompts(answers);
+  const posted: ToWebview[] = [];
+  await handleMessage(msg, (r) => posted.push(r), undefined, prompts);
+  return { posted, calls };
+}
+
 suite('checkout', () => {
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repoDir(), encoding: 'utf8' }).trim();
   const branch = () => vscode.commands.executeCommand<string | undefined>('stagehand.showCurrentBranch');
@@ -542,12 +564,12 @@ suite('checkout', () => {
     git('checkout', '-q', 'integration-branch');
   });
 
-  test('checking out the earlier commit detaches HEAD there; the integration-branch tip gets the branch back', async () => {
+  test('stagehand.checkout of the earlier commit detaches HEAD there; the integration-branch tip gets the branch back', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
-    assert.strictEqual(await vscode.commands.executeCommand('stagehand.history.checkout', init.hash), true);
+    assert.deepStrictEqual(await vscode.commands.executeCommand('stagehand.checkout', init.hash), { type: 'refresh' });
     assert.strictEqual(git('rev-parse', 'HEAD'), init.hash);
     assert.strictEqual(await branch(), undefined);
-    assert.strictEqual(await vscode.commands.executeCommand('stagehand.history.checkout', modify.hash), true);
+    assert.deepStrictEqual(await vscode.commands.executeCommand('stagehand.checkout', modify.hash), { type: 'refresh' });
     assert.strictEqual(await branch(), 'integration-branch');
   });
 
@@ -555,45 +577,45 @@ suite('checkout', () => {
     const modify = await commitNamed('modify');
     git('branch', 'other-branch', modify.hash);
     try {
-      const offered: string[][] = [];
-      const ui = (answer: string | undefined) => ({ pick: async (b: string[]) => (offered.push(b), answer), error: () => assert.fail('no error'), confirmStash: async () => assert.fail('no modal'), warn: () => assert.fail('no warning') });
-      assert.strictEqual(await checkout(modify.hash, ui(undefined)), false);
+      const cancelled = await withPrompts({ type: 'checkout', hash: modify.hash }, { pickBranch: async () => undefined });
+      assert.deepStrictEqual(cancelled, { posted: [], calls: [['pickBranch', ['integration-branch', 'other-branch']]] });
       assert.strictEqual(await branch(), 'integration-branch');
-      assert.strictEqual(await checkout(modify.hash, ui('other-branch')), true);
+      const picked = await withPrompts({ type: 'checkout', hash: modify.hash }, { pickBranch: async () => 'other-branch' });
+      assert.deepStrictEqual(picked.posted, [{ type: 'refresh' }]);
       assert.strictEqual(await branch(), 'other-branch');
-      assert.deepStrictEqual(offered, [['integration-branch', 'other-branch'], ['integration-branch', 'other-branch']]);
     } finally {
       git('checkout', '-q', 'integration-branch');
       git('branch', '-D', 'other-branch');
     }
   });
 
-  const noUi = { pick: async () => assert.fail('no pick'), confirmStash: async () => assert.fail('no modal'), error: () => assert.fail('no error'), warn: () => assert.fail('no warning') };
-
-  test('a checkout refused for another reason shows git\'s reason and changes nothing', async () => {
+  test('a checkout refused for another reason shows git\'s reason in a notification, posts nothing and changes nothing', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
     const lock = join(repoDir(), '.git', 'index.lock');
     writeFileSync(lock, '');
     try {
-      const errors: string[] = [];
-      assert.strictEqual(await checkout(init.hash, { ...noUi, error: (m) => errors.push(m) }), false);
+      const errors: unknown[] = [];
+      const { posted, calls } = await stubbingWindow('showErrorMessage', async (m: unknown) => { errors.push(m); },
+        () => withPrompts({ type: 'checkout', hash: init.hash }));
+      assert.deepStrictEqual([posted, calls], [[], []]);
       assert.strictEqual(errors.length, 1);
-      assert.match(errors[0]!, /index\.lock/);
+      assert.match(String(errors[0]), /^Stagehand: Checkout failed: .*index\.lock/s);
       assert.strictEqual(git('rev-parse', 'HEAD'), modify.hash);
     } finally {
       rmSync(lock);
     }
   });
 
-  test('uncommitted changes in the way open the Stash & Checkout modal; Cancel changes nothing', async () => {
+  test('uncommitted changes in the way ask Stash & Checkout; Cancel changes nothing', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
     const file = join(repoDir(), 'file.txt');
     writeFileSync(file, 'dirty\n');
     try {
-      const reasons: string[] = [];
-      assert.strictEqual(await checkout(init.hash, { ...noUi, confirmStash: async (r) => (reasons.push(r), false) }), false);
-      assert.strictEqual(reasons.length, 1);
-      assert.match(reasons[0]!, /file\.txt/);
+      const { posted, calls } = await withPrompts({ type: 'checkout', hash: init.hash }, { confirmStash: async () => false });
+      assert.deepStrictEqual(posted, []);
+      assert.strictEqual(calls.length, 1);
+      assert.strictEqual(calls[0]![0], 'confirmStash');
+      assert.match(String(calls[0]![1]), /file\.txt/);
       assert.strictEqual(git('rev-parse', 'HEAD'), modify.hash);
       assert.strictEqual(await branch(), 'integration-branch');
       assert.strictEqual(readFileSync(file, 'utf8'), 'dirty\n');
@@ -603,33 +625,18 @@ suite('checkout', () => {
     }
   });
 
-  test('choosing Stash & Checkout moves HEAD; conflicting changes are kept in the stash and the user is told', async () => {
-    const init = await commitNamed('init');
-    const file = join(repoDir(), 'file.txt');
-    writeFileSync(file, 'dirty\n');
-    try {
-      const warnings: string[] = [];
-      assert.strictEqual(await checkout(init.hash, { ...noUi, confirmStash: async () => true, warn: (m) => warnings.push(m) }), true);
-      assert.strictEqual(git('rev-parse', 'HEAD'), init.hash);
-      assert.deepStrictEqual(warnings, [STASH_KEPT]);
-      assert.strictEqual(git('show', 'stash@{0}:file.txt'), 'dirty');
-    } finally {
-      git('reset', '-q', '--hard');
-      git('stash', 'drop', '-q');
-      git('checkout', '-q', 'integration-branch');
-    }
-  });
-
-  test('the checkout command with stashAndCheckout: true skips the modal; HEAD moves and the change survives', async () => {
+  test('choosing Stash & Checkout moves HEAD; conflicting changes are kept in the stash, the user is told, untracked files come back', async () => {
     const init = await commitNamed('init');
     const file = join(repoDir(), 'file.txt');
     const untracked = join(repoDir(), 'untracked.txt');
     writeFileSync(file, 'dirty\n');
     writeFileSync(untracked, 'mine\n');
     try {
-      assert.strictEqual(await vscode.commands.executeCommand('stagehand.history.checkout', init.hash, { stashAndCheckout: true }), true);
+      const warnings: string[] = [];
+      const { posted } = await withPrompts({ type: 'checkout', hash: init.hash }, { confirmStash: async () => true, warn: (m) => warnings.push(m) });
+      assert.deepStrictEqual(posted, [{ type: 'refresh' }]);
       assert.strictEqual(git('rev-parse', 'HEAD'), init.hash);
-      // file.txt conflicts with init, so the change is kept in the stash; the untracked file comes back.
+      assert.deepStrictEqual(warnings, [STASH_KEPT]);
       assert.strictEqual(git('show', 'stash@{0}:file.txt'), 'dirty');
       assert.match(readFileSync(file, 'utf8'), /dirty/);
       assert.strictEqual(readFileSync(untracked, 'utf8'), 'mine\n');
@@ -641,7 +648,20 @@ suite('checkout', () => {
     }
   });
 
-  test('a checkout message runs the command and asks the webview to reload (keeping its filter), so the HEAD marker moves', async () => {
+  test('the VS Code prompts: the branch quick pick and the Stash & Checkout modal', async () => {
+    const picks: unknown[][] = [];
+    await stubbingWindow('showQuickPick', async (...a: unknown[]) => (picks.push(a), 'b'), async () =>
+      assert.strictEqual(await vscodePrompts.pickBranch(['a', 'b']), 'b'));
+    assert.deepStrictEqual(picks, [[['a', 'b'], { placeHolder: 'Several branches point at this commit; check out which?' }]]);
+    const modals: unknown[][] = [];
+    for (const choice of ['Stash & Checkout', undefined]) {
+      await stubbingWindow('showWarningMessage', async (...a: unknown[]) => (modals.push(a), choice), async () =>
+        assert.strictEqual(await vscodePrompts.confirmStash('reason'), choice !== undefined));
+    }
+    assert.deepStrictEqual(modals[0], ['Your uncommitted changes would be overwritten by checkout.', { modal: true, detail: 'reason' }, 'Stash & Checkout']);
+  });
+
+  test('a checkout message asks the webview to reload (keeping its filter), so the HEAD marker moves', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
     // Both commits share a timestamp, so match by hash rather than list order.
     const refs = async () => Object.fromEntries((await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', {})).map((c) => [c.hash, c.refs]));
@@ -653,10 +673,6 @@ suite('checkout', () => {
     await handleMessage({ type: 'checkout', hash: modify.hash }, (r) => again.push(r));
     assert.deepStrictEqual(again, [{ type: 'refresh' }]);
     assert.deepStrictEqual(await refs(), { [init.hash]: [], [modify.hash]: [{ kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch', current: true }] });
-  });
-
-  test('a refused checkout message posts nothing', async () => {
-    await handleMessage({ type: 'checkout', hash: 'abc123' }, () => assert.fail('no reply'), async () => false);
   });
 });
 
@@ -760,7 +776,7 @@ suite('revert and cherry-pick', () => {
     git('add', 'other.txt');
     git('commit', '-q', '-m', 'other');
     const other = git('rev-parse', 'HEAD');
-    assert.strictEqual(await vscode.commands.executeCommand('stagehand.revert', [modify.hash, other]), undefined);
+    assert.deepStrictEqual(await vscode.commands.executeCommand('stagehand.revert', [modify.hash, other]), { type: 'refresh' });
     assert.deepStrictEqual(git('log', '-3', '--format=%s').split('\n'), ['Revert "modify"', 'Revert "other"', 'other']);
     assert.strictEqual(git('log', '-1', '--format=%b'), `This reverts commit ${modify.hash}.`);
     assert.strictEqual(readFileSync(file(), 'utf8'), 'old\n');
@@ -823,7 +839,7 @@ suite('revert and cherry-pick', () => {
 
   test('stagehand.cherryPick creates one commit per commit, oldest first, with the original message', async () => {
     const [p1, p2] = offBranch(['pick1.txt', '1\n'], ['pick2.txt', '2\n']);
-    assert.strictEqual(await vscode.commands.executeCommand('stagehand.cherryPick', [p2!, p1!]), undefined);
+    assert.deepStrictEqual(await vscode.commands.executeCommand('stagehand.cherryPick', [p2!, p1!]), { type: 'refresh' });
     assert.deepStrictEqual(git('log', '-3', '--format=%B').split('\n').filter(Boolean), ['pick 2', 'pick 1', git('log', '-1', '--format=%s', tip)]);
     assert.strictEqual(git('rev-parse', 'HEAD~2'), tip);
     assert.strictEqual(readFileSync(join(repoDir(), 'pick2.txt'), 'utf8'), '2\n');
@@ -890,15 +906,13 @@ suite('edit commit message', () => {
       // no remote
     }
   });
-  const noModal = () => {
-    throw new Error('no force-push warning expected');
-  };
 
   test('stagehand.editMessage changes the message and keeps the working tree', async () => {
     writeFileSync(file(), 'dirty\n');
     const parent = git('rev-parse', 'HEAD~1');
-    const fresh = await vscode.commands.executeCommand<string>('stagehand.editMessage', parent, 'init, reworded');
-    assert.strictEqual(git('rev-parse', 'HEAD~1'), fresh);
+    const reply = await vscode.commands.executeCommand<ToWebview>('stagehand.editMessage', parent, 'init, reworded');
+    const fresh = git('rev-parse', 'HEAD~1');
+    assert.deepStrictEqual(reply, { type: 'edited', hash: parent, newHash: fresh });
     assert.strictEqual(git('log', '-1', '--format=%B', fresh), 'init, reworded');
     assert.strictEqual(git('log', '-1', '--format=%s'), git('log', '-1', '--format=%s', tip));
     assert.strictEqual(git('rev-parse', 'HEAD^{tree}'), git('rev-parse', `${tip}^{tree}`));
@@ -920,20 +934,33 @@ suite('edit commit message', () => {
   });
 
   test('a commit the upstream has asks before editing (Cancel changes nothing); without an upstream nothing is asked', async () => {
-    assert.ok(await editCommitMessage(tip, 'no upstream', noModal));
+    const unpushed = await withPrompts({ type: 'editMessage', hash: tip, message: 'no upstream' });
+    assert.deepStrictEqual(unpushed.calls, []);
+    assert.strictEqual(unpushed.posted[0]?.type, 'edited');
     git('reset', '-q', '--hard', tip);
     git('remote', 'add', 'origin', 'https://example.invalid/r.git');
     git('update-ref', 'refs/remotes/origin/integration-branch', tip);
     git('config', 'branch.integration-branch.remote', 'origin');
     git('config', 'branch.integration-branch.merge', 'refs/heads/integration-branch');
-    const asked: string[] = [];
-    assert.strictEqual(await editCommitMessage(tip, 'pushed', async (h) => (asked.push(h), false)), undefined);
-    assert.deepStrictEqual(asked, [tip]);
+    const no = await withPrompts({ type: 'editMessage', hash: tip, message: 'pushed' }, { confirmForcePush: async () => false });
+    assert.deepStrictEqual(no, { posted: [], calls: [['confirmForcePush', tip, 'Edit']] });
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
-    const fresh = await editCommitMessage(tip, 'pushed', async (h) => (asked.push(h), true));
-    assert.strictEqual(git('rev-parse', 'HEAD'), fresh);
+    const yes = await withPrompts({ type: 'editMessage', hash: tip, message: 'pushed' }, { confirmForcePush: async () => true });
+    assert.deepStrictEqual(yes.posted, [{ type: 'edited', hash: tip, newHash: git('rev-parse', 'HEAD') }]);
     assert.strictEqual(git('log', '-1', '--format=%s'), 'pushed');
     git('update-ref', '-d', 'refs/remotes/origin/integration-branch');
+  });
+
+  test('the VS Code force-push modal names the commit and the action', async () => {
+    const modals: unknown[][] = [];
+    for (const [verb, choice] of [['Edit', 'Edit Anyway'], ['Undo', undefined]] as const) {
+      await stubbingWindow('showWarningMessage', async (...a: unknown[]) => (modals.push(a), choice), async () =>
+        assert.strictEqual(await vscodePrompts.confirmForcePush('a'.repeat(40), verb), choice !== undefined));
+    }
+    assert.deepStrictEqual(modals, [
+      ["aaaaaaaa is already pushed. Editing it means you'll need to force-push. Edit anyway?", { modal: true }, 'Edit Anyway'],
+      ["aaaaaaaa is already pushed. Undoing it means you'll need to force-push. Undo anyway?", { modal: true }, 'Undo Anyway'],
+    ]);
   });
 });
 
@@ -952,21 +979,16 @@ suite('new branch and tag', () => {
     for (const b of ['it-branch', 'it-blocked', 'it-msg-branch']) tryGit('branch', '-D', b);
     for (const t of ['it-tag', 'it-msg-tag']) tryGit('tag', '-d', t);
   });
-  /** Runs commands for real, answering the name input box with `name`. */
-  const answering = (name: string | undefined) => (command: string, ...args: unknown[]) =>
-    command === 'stagehand.history.askRefName' ? Promise.resolve(name) : vscode.commands.executeCommand(command, ...args);
-  const replies = async (msg: Parameters<typeof handleMessage>[0], name: string | undefined) => {
-    const posted: ToWebview[] = [];
-    await handleMessage(msg, (r) => posted.push(r), answering(name));
-    return posted;
-  };
+  /** Answers the name input box with `name`. */
+  const replies = async (msg: ToExtension, name: string | undefined) => (await withPrompts(msg, { askRefName: async () => name })).posted;
 
-  test('stagehand.newBranch creates the branch at the commit and switches to it; stagehand.newTag creates a lightweight tag', async () => {
+  test('stagehand.newBranch asks for a name, creates the branch at the commit and switches to it; stagehand.newTag creates a lightweight tag', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
-    await vscode.commands.executeCommand('stagehand.newTag', modify.hash, 'it-tag');
+    const named = (name: string) => async () => name;
+    await stubbingWindow('showInputBox', named('it-tag'), () => vscode.commands.executeCommand('stagehand.newTag', modify.hash));
     assert.strictEqual(git('rev-parse', 'refs/tags/it-tag'), modify.hash);
     assert.strictEqual(git('cat-file', '-t', 'refs/tags/it-tag'), 'commit');
-    await vscode.commands.executeCommand('stagehand.newBranch', init.hash, 'it-branch');
+    await stubbingWindow('showInputBox', named('it-branch'), () => vscode.commands.executeCommand('stagehand.newBranch', init.hash));
     assert.strictEqual(git('rev-parse', 'refs/heads/it-branch'), init.hash);
     assert.strictEqual(git('symbolic-ref', '--short', 'HEAD'), 'it-branch');
     assert.strictEqual(readFileSync(file(), 'utf8'), 'old\n');
@@ -998,12 +1020,18 @@ suite('new branch and tag', () => {
       [{ type: 'refusal', message: "A branch named 'it-blocked' already exists" }]);
   });
 
-  test('the name input box validates as you type', async () => {
+  test('the name input box validates as you type, through the VS Code prompts', async () => {
+    const init = await commitNamed('init');
     const asked: vscode.InputBoxOptions[] = [];
-    const show = (async (o: vscode.InputBoxOptions) => (asked.push(o), 'x')) as unknown as typeof vscode.window.showInputBox;
-    assert.strictEqual(await askRefName('branch', show), 'x');
-    await askRefName('tag', show);
-    assert.deepStrictEqual(asked.map((o) => o.title), ['New Branch', 'New Tag']);
+    const show = async (o: vscode.InputBoxOptions) => { asked.push(o); return undefined; }; // cancelled
+    await stubbingWindow('showInputBox', show, async () => {
+      await handleMessage({ type: 'newBranch', hash: init.hash }, () => assert.fail('cancelled: no reply'));
+      await handleMessage({ type: 'newTag', hash: init.hash }, () => assert.fail('cancelled: no reply'));
+    });
+    assert.deepStrictEqual(asked.map((o) => [o.title, o.prompt]), [
+      ['New Branch', 'Name of the new branch (created here and checked out)'],
+      ['New Tag', 'Name of the new tag'],
+    ]);
     const [branch, tag] = asked.map((o) => o.validateInput!);
     git('tag', 'it-tag');
     assert.strictEqual(await branch!('integration-branch'), "A branch named 'integration-branch' already exists");
@@ -1021,25 +1049,32 @@ suite('reset current branch', () => {
   let tip = '';
   setup(() => { tip = git('rev-parse', 'HEAD'); });
   teardown(() => git('reset', '-q', '--hard', tip)); // test cleanup only; the extension never hard-resets
-  const replies = async (msg: Parameters<typeof handleMessage>[0], mode: string | undefined) => {
-    const posted: ToWebview[] = [];
-    await handleMessage(msg, (r) => posted.push(r), (command: string, ...args: unknown[]) =>
-      command === 'stagehand.history.askResetMode' ? Promise.resolve(mode) : vscode.commands.executeCommand(command, ...args));
-    return posted;
-  };
+  /** Answers the mode quick pick with `mode`. */
+  const replies = async (msg: ToExtension, mode: ResetMode | undefined) => (await withPrompts(msg, { askResetMode: async () => mode })).posted;
 
-  test('stagehand.reset moves the branch, keeping the changes unstaged (mixed)', async () => {
+  test('stagehand.reset asks for the mode and moves the branch, keeping the changes unstaged (mixed)', async () => {
     const init = await commitNamed('init');
-    await vscode.commands.executeCommand('stagehand.reset', init.hash, 'mixed');
+    const pickFirst = async (items: unknown[]) => items[0]; // Mixed
+    await stubbingWindow('showQuickPick', pickFirst, () => vscode.commands.executeCommand('stagehand.reset', init.hash));
     assert.strictEqual(git('rev-parse', 'refs/heads/integration-branch'), init.hash);
     assert.strictEqual(git('symbolic-ref', '--short', 'HEAD'), 'integration-branch');
     assert.strictEqual(git('status', '--porcelain'), 'M file.txt'); // trimmed ' M'
     assert.strictEqual(readFileSync(file(), 'utf8'), 'new\n');
   });
 
-  test('stagehand.reset refuses hard', async () => {
+  test('a reset message answered mixed by the prompts posts refresh and moves HEAD', async () => {
     const init = await commitNamed('init');
-    await assert.rejects(Promise.resolve(vscode.commands.executeCommand('stagehand.reset', init.hash, 'hard')), /Not a reset mode/);
+    const { posted, calls } = await withPrompts({ type: 'reset', hash: init.hash }, { askResetMode: async () => 'mixed' });
+    assert.deepStrictEqual(posted, [{ type: 'refresh' }]);
+    assert.deepStrictEqual(calls, [['askResetMode']]);
+    assert.strictEqual(git('rev-parse', 'HEAD'), init.hash);
+  });
+
+  test('reset refuses hard', async () => {
+    const init = await commitNamed('init');
+    const [reply] = await replies({ type: 'reset', hash: init.hash }, 'hard' as ResetMode);
+    assert.strictEqual(reply?.type, 'refusal');
+    assert.match((reply as { message: string }).message, /Not a reset mode/);
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
   });
 
@@ -1065,12 +1100,13 @@ suite('reset current branch', () => {
   test('the mode quick pick offers Mixed (first, the default), Soft, Keep with descriptions; never Hard', async () => {
     let items: (vscode.QuickPickItem & { mode: string })[] = [];
     let options: vscode.QuickPickOptions | undefined;
-    const show = (async (i: typeof items, o: vscode.QuickPickOptions) => { items = i; options = o; return i[1]; }) as unknown as typeof vscode.window.showQuickPick;
-    assert.strictEqual(await askResetMode(show), 'soft');
+    const show = async (i: typeof items, o: vscode.QuickPickOptions) => { items = i; options = o; return i[1]; };
+    assert.strictEqual(await stubbingWindow('showQuickPick', show, async () => vscodePrompts.askResetMode()), 'soft');
     assert.deepStrictEqual(items.map((i) => [i.label, i.mode]), [['Mixed', 'mixed'], ['Soft', 'soft'], ['Keep', 'keep']]);
     assert.ok(items.every((i) => i.description));
+    assert.strictEqual(options?.title, 'Reset Current Branch to Here');
     assert.strictEqual(options?.ignoreFocusOut, true);
-    assert.strictEqual(await askResetMode((async () => undefined) as unknown as typeof vscode.window.showQuickPick), undefined);
+    assert.strictEqual(await stubbingWindow('showQuickPick', async () => undefined, async () => vscodePrompts.askResetMode()), undefined);
   });
 });
 
@@ -1096,7 +1132,7 @@ suite('undo commit', () => {
 
   test('stagehand.undoCommit moves the branch back one commit, keeping its changes staged', async () => {
     const parent = git('rev-parse', 'HEAD~1');
-    assert.strictEqual(await vscode.commands.executeCommand('stagehand.undoCommit', tip), true);
+    assert.deepStrictEqual(await vscode.commands.executeCommand('stagehand.undoCommit', tip), { type: 'refresh' });
     assert.strictEqual(git('rev-parse', 'refs/heads/integration-branch'), parent);
     assert.strictEqual(git('symbolic-ref', '--short', 'HEAD'), 'integration-branch');
     assert.strictEqual(git('status', '--porcelain'), 'M  file.txt');
@@ -1115,20 +1151,20 @@ suite('undo commit', () => {
   });
 
   test('a HEAD the upstream has asks first (Cancel changes nothing); without an upstream nothing is asked', async () => {
-    const noModal = () => { throw new Error('no force-push warning expected'); };
     const parent = git('rev-parse', 'HEAD~1');
     git('remote', 'add', 'origin', 'https://example.invalid/r.git');
     git('update-ref', 'refs/remotes/origin/integration-branch', parent);
     git('config', 'branch.integration-branch.remote', 'origin');
     git('config', 'branch.integration-branch.merge', 'refs/heads/integration-branch');
-    assert.strictEqual(await undoCommit(tip, noModal), true); // upstream is behind HEAD: not pushed
+    // The upstream is behind HEAD: not pushed, so nothing is asked.
+    assert.deepStrictEqual(await withPrompts({ type: 'undoCommit', hash: tip }), { posted: [{ type: 'refresh' }], calls: [] });
     git('reset', '-q', '--soft', tip);
     git('update-ref', 'refs/remotes/origin/integration-branch', tip);
-    const asked: string[] = [];
-    assert.strictEqual(await undoCommit(tip, async (h) => (asked.push(h), false)), false);
-    assert.deepStrictEqual(asked, [tip]);
+    const no = await withPrompts({ type: 'undoCommit', hash: tip }, { confirmForcePush: async () => false });
+    assert.deepStrictEqual(no, { posted: [], calls: [['confirmForcePush', tip, 'Undo']] });
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
-    assert.strictEqual(await undoCommit(tip, async (h) => (asked.push(h), true)), true);
+    const yes = await withPrompts({ type: 'undoCommit', hash: tip }, { confirmForcePush: async () => true });
+    assert.deepStrictEqual(yes.posted, [{ type: 'refresh' }]);
     assert.strictEqual(git('rev-parse', 'HEAD'), parent);
     git('update-ref', '-d', 'refs/remotes/origin/integration-branch');
   });
