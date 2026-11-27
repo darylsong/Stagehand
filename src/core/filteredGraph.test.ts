@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { listCommits, type LogFilter } from './git';
+import { graph } from './graph';
 import { createTestRepo, type TestRepo } from './testRepo';
 
 let repo: TestRepo;
@@ -38,10 +39,22 @@ it('a text filter, and text plus branches', async () => {
   expect(await edges({ text: 'fix', branches: ['refs/heads/side'] })).toEqual([[s, [broken(a2)]], [a2, []]]);
 });
 
-it('a hash match is a visible commit: matches above connect into it', async () => {
-  const { b1 } = await line();
-  const top = await repo.commit(`mentions ${b1.slice(0, 10)}`);
-  expect(await edges({ text: b1.slice(0, 10) })).toEqual([[b1, []], [top, [broken(b1)]]]); // hash match first
+it('a hash match above its descendants: they skip it rather than draw an edge up into it, and the graph closes', async () => {
+  repo = await createTestRepo();
+  await repo.commit('a');
+  const b1 = await repo.commit('b1');
+  await repo.commit('c');
+  const revert = await repo.commit(`revert ${b1.slice(0, 10)}`);
+  await repo.commit('d');
+  const again = await repo.commit(`again ${b1.slice(0, 10)}`);
+  const commits = await listCommits(repo.dir, { filter: { text: b1.slice(0, 10) } });
+  expect(commits.map((c) => [c.hash, c.graphParents])).toEqual([[b1, []], [again, [broken(revert)]], [revert, []]]); // hash match first
+  const { rows, state } = graph(commits);
+  expect(state.lanes).toEqual([]); // no lane left awaiting b1
+  expect(rows[1]!.lines).toEqual([{ x1: 0, y1: 0.5, x2: 0, y2: 1, color: rows[1]!.color, broken: true }]);
+  const paged = [];
+  for (let skip = 0; skip < commits.length; skip++) paged.push(...await listCommits(repo.dir, { filter: { text: b1.slice(0, 10) }, skip, limit: 1 }));
+  expect(paged).toEqual(commits);
 });
 
 it('paging with limit 1 gives the same graphParents as one page', async () => {

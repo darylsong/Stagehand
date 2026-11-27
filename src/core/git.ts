@@ -153,7 +153,8 @@ export async function listCommits(cwd: string, { skip = 0, limit = 1000, filter 
     })();
     if (!grep.length || !commits.length) return commits; // branch-only or no filter: git's parents are the graph's
     const visible = new Set((await git(cwd, ['rev-list', ...grep, ...revs, '--'])).split('\n').filter(Boolean));
-    if (hit) visible.add(hit.hash);
+    // The hit sits above its own descendants, so they don't draw edges up into it: they pass through it as if hidden.
+    if (hit) visible.delete(hit.hash);
     const ancestry = (await git(cwd, ['rev-list', '--topo-order', '--parents', ...revs, '--'])).split('\n').filter(Boolean).map((l) => l.split(' '));
     const near = nearestVisible(ancestry, visible);
     return commits.map((c) => ({ ...c, graphParents: near(c.parents) }));
