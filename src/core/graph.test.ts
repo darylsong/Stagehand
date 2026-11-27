@@ -64,4 +64,39 @@ describe('graph', () => {
     expect([...first.rows, ...second.rows]).toEqual(branchMergeRows);
     expect(first.state).toEqual(saved); // pure: the carried state isn't mutated
   });
+
+  // Filtered: T's nearest visible ancestor A is broken (hidden commits between), S's parent A is real; X's line passes T and S.
+  const gp = (hash: string, broken: boolean) => ({ hash, broken });
+  const filtered = [
+    { hash: 'T', parents: ['h1'], graphParents: [gp('A', true)] },
+    { hash: 'S', parents: ['A'], graphParents: [gp('A', false)] },
+    { hash: 'X', parents: ['h2'], graphParents: [] },
+    { hash: 'A', parents: ['h3'], graphParents: [] },
+  ];
+  const dashed = (l: ReturnType<typeof line>) => ({ ...l, broken: true });
+  const filteredRows = [
+    { col: 0, color: 0, width: 1, lines: [dashed(out(0, 0, 0))] },
+    { col: 1, color: 1, width: 2, lines: [dashed(pass(0, 0)), out(1, 1, 1)] },
+    { col: 2, color: 2, width: 3, lines: [dashed(pass(0, 0)), pass(1, 1)] }, // no graphParents: no edge below X
+    { col: 0, color: 0, width: 2, lines: [dashed(into(0, 0, 0)), into(1, 0, 1)] },
+  ];
+
+  it('graphParents: every segment of a broken edge is broken, in one lane and colour; solid edges stay solid', () => {
+    const { rows, state } = graph(filtered);
+    expect(rows).toEqual(filteredRows);
+    expect(state).toEqual({ lanes: [], nextColor: 3 });
+  });
+
+  it('a broken edge split across pages stays broken', () => {
+    const first = graph(filtered.slice(0, 1));
+    expect(first.state).toEqual({ lanes: [{ hash: 'A', color: 0, broken: true }], nextColor: 1 });
+    const second = graph(filtered.slice(1), first.state);
+    expect([...first.rows, ...second.rows]).toEqual(filteredRows);
+  });
+
+  it('without graphParents nothing is broken; with all-solid graphParents the output is the same as from parents', () => {
+    const solid = branchMerge.map((x) => ({ ...x, graphParents: x.parents.map((hash) => ({ hash, broken: false })) }));
+    expect(graph(solid).rows).toEqual(branchMergeRows);
+    expect(JSON.stringify(graph(branchMerge))).not.toContain('broken');
+  });
 });

@@ -34,7 +34,11 @@ export interface Commit {
   authorDate: string;
   /** Decorations with full refnames, e.g. `HEAD -> refs/heads/main`, `HEAD` (detached), `tag: refs/tags/v1`, `refs/remotes/origin/main`. */
   refs: string[];
+  /** Only under a text or author filter: the nearest visible ancestors down each parent line; `broken` = hidden commits in between. */
+  graphParents?: GraphParent[];
 }
+
+export interface GraphParent { hash: string; broken: boolean }
 
 const LOG_FIELDS = ['%H', '%P', '%s', '%an', '%ae', '%aI', '%D'];
 
@@ -139,15 +143,48 @@ export async function listCommits(cwd: string, { skip = 0, limit = 1000, filter 
     ]);
     const page = async (s: number, n: number) => parseLog(await log(LOG_FIELDS.join('%x00'), s, n));
     const hit = filter.text ? await hashMatch(cwd, filter.text, revs, patterns({ authors: filter.authors })) : undefined;
-    if (!hit) return await page(skip, limit);
-    // The list is [hit, ...matches without hit]; map the page back onto the message matches.
-    const drop = (cs: Commit[]) => cs.filter((c) => c.hash !== hit.hash);
-    if (skip === 0) return [hit, ...drop(await page(0, limit))].slice(0, limit);
-    const before = (await log('%H', 0, skip - 1)).split('\0').includes(hit.hash); // hit among the matches already passed
-    return before ? page(skip, limit) : drop(await page(skip - 1, limit + 1)).slice(0, limit);
+    const commits = await (async () => {
+      if (!hit) return await page(skip, limit);
+      // The list is [hit, ...matches without hit]; map the page back onto the message matches.
+      const drop = (cs: Commit[]) => cs.filter((c) => c.hash !== hit.hash);
+      if (skip === 0) return [hit, ...drop(await page(0, limit))].slice(0, limit);
+      const before = (await log('%H', 0, skip - 1)).split('\0').includes(hit.hash); // hit among the matches already passed
+      return before ? page(skip, limit) : drop(await page(skip - 1, limit + 1)).slice(0, limit);
+    })();
+    if (!grep.length || !commits.length) return commits; // branch-only or no filter: git's parents are the graph's
+    const visible = new Set((await git(cwd, ['rev-list', ...grep, ...revs, '--'])).split('\n').filter(Boolean));
+    if (hit) visible.add(hit.hash);
+    const ancestry = (await git(cwd, ['rev-list', '--topo-order', '--parents', ...revs, '--'])).split('\n').filter(Boolean).map((l) => l.split(' '));
+    const near = nearestVisible(ancestry, visible);
+    return commits.map((c) => ({ ...c, graphParents: near(c.parents) }));
   } catch (err) {
     throw await classify(cwd, err);
   }
+}
+
+/**
+ * For filtered lists: maps a commit's real parents to its nearest visible ancestors. A visible parent is a solid edge; a hidden
+ * one is walked through hidden ancestors to the visible commits it reaches, each a broken edge. Parent order is kept, duplicates
+ * dropped, solid beats broken. `ancestry` is `rev-list --topo-order --parents` (children before parents).
+ * ponytail: recomputed per request over the whole history, and a hidden commit's set can grow with the visible ones; cache by
+ * filter and ref state if this gets slow on very large repositories.
+ */
+function nearestVisible(ancestry: string[][], visible: Set<string>): (parents: string[]) => GraphParent[] {
+  const reach = new Map<string, string[]>(); // hidden commit -> nearest visible ancestors, in parent order
+  const edges = (parents: string[]): GraphParent[] => {
+    const out = new Map<string, boolean>();
+    for (const p of parents) {
+      if (visible.has(p)) out.set(p, false);
+      else for (const a of reach.get(p) ?? []) if (!out.has(a)) out.set(a, true);
+    }
+    return [...out].map(([hash, broken]) => ({ hash, broken }));
+  };
+  // Parents before children, so each hidden parent's set is ready when its child needs it (no recursion on long hidden runs).
+  for (let i = ancestry.length - 1; i >= 0; i--) {
+    const [h, ...ps] = ancestry[i]!;
+    if (!visible.has(h!)) reach.set(h!, edges(ps).map((e) => e.hash));
+  }
+  return edges;
 }
 
 /** The listed commit that `text` (4–40 hex chars) is a unique hash prefix of, if any. */

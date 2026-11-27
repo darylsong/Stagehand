@@ -1616,7 +1616,7 @@ test.describe('text search', () => {
     expect((await loads(p)).slice(5)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 6 }]);
   });
 
-  test('graph hidden while text is set; selection kept where still listed; late replies to older searches ignored; empty state clears', async ({ page: p }) => {
+  test('graph kept while text is set; selection kept where still listed; late replies to older searches ignored; empty state clears', async ({ page: p }) => {
     await p.setViewportSize({ width: 1000, height: 500 });
     await setup(p);
     await reply(p, 1, linear);
@@ -1632,8 +1632,8 @@ test.describe('text search', () => {
     await reply(p, 2, [linear[1]!, linear[2]!, linear[3]!]);
     await expect(subjects(p)).toHaveText(['Commit number 1', 'Commit number 2', 'Commit number 3']);
     await expect(p.locator('.row.selected .subject')).toHaveText(['Commit number 2']);
-    await expect(p.locator('.graph').first()).toBeHidden();
-    await expect(p.locator('.head-graph')).toBeHidden();
+    await expect(p.locator('.graph').first()).toBeVisible();
+    await expect(p.locator('.head-graph')).toBeVisible();
 
     await box.fill('Commit number 7');
     await box.press('Enter');
@@ -1671,7 +1671,7 @@ test.describe('text search', () => {
     expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { text: 'parser' } }]);
     await reply(p, 1, [linear[0]!]);
     await expect(p.locator('input.search')).toHaveValue('parser');
-    await expect(p.locator('.graph').first()).toBeHidden();
+    await expect(p.locator('.graph').first()).toBeVisible();
     // The refresh button and the ref watcher's refresh reload with the filter.
     await p.locator('button.refresh').click();
     await p.evaluate(() => window.postMessage({ type: 'refresh', external: true }, '*'));
@@ -1817,7 +1817,7 @@ test.describe('user filter', () => {
   const linear = commits.map((c, i) => ({ ...c, parents: commits[i + 1] ? [commits[i + 1]!.hash] : [] }));
   const reply = (p: import('@playwright/test').Page, seq: number) => send(p, { type: 'commits', skip: 0, limit: 1000, seq, commits: linear });
 
-  test('lists me first, narrows, ticks authors into the filter, hides the graph, labels the button and ✕ clears it', async ({ page: p }) => {
+  test('lists me first, narrows, ticks authors into the filter, keeps the graph, labels the button and ✕ clears it', async ({ page: p }) => {
     await p.setViewportSize({ width: 1000, height: 500 });
     await setup(p);
     await reply(p, 1);
@@ -1844,7 +1844,7 @@ test.describe('user filter', () => {
     await expect(clear).toBeVisible();
     await reply(p, 2);
     await expect(p.locator('.row')).toHaveCount(25);
-    await expect(p.locator('.graph').first()).toBeHidden(); // an author filter hides the graph
+    await expect(p.locator('.graph').first()).toBeVisible(); // an author filter keeps the graph
 
     await p.locator('.user-filter .popover-filter').fill('');
     await items.filter({ hasText: /^J\. \(Jay\) Doe$/ }).locator('input').check();
@@ -1853,7 +1853,7 @@ test.describe('user filter', () => {
     await reply(p, 3);
     await p.screenshot({ path: 'test-results/screenshots/004-user-filter.png' });
 
-    // ✕ clears it and the graph comes back.
+    // ✕ clears it.
     await clear.click();
     expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 4 });
     await expect(button).toHaveText('User');
@@ -1882,12 +1882,12 @@ test.describe('user filter', () => {
     expect((await loads(p)).at(-1)!.filter).toEqual({ branches: ['refs/heads/main'], authors: ['Ann'], text: 'Fix' });
   });
 
-  test('a saved author no longer in the history is dropped when authors arrive; the graph is hidden from the start', async ({ page: p }) => {
+  test('a saved author no longer in the history is dropped when authors arrive; the graph shows from the start', async ({ page: p }) => {
     await setup(p, { filter: { authors: ['Gone', 'Ann'] } });
     expect(await loads(p)).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { authors: ['Gone', 'Ann'] } }]);
     await reply(p, 1);
     await expect(p.locator('.row')).toHaveCount(25);
-    await expect(p.locator('.graph').first()).toBeHidden();
+    await expect(p.locator('.graph').first()).toBeVisible();
     await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: 2 selected');
     await send(p, { type: 'authors', ...authors });
     await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: Ann');
@@ -2084,12 +2084,12 @@ test.describe('one-step filter repaint', () => {
     expect(await view(p)).toEqual(full);
     await p.screenshot({ path: 'test-results/screenshots/006-filter-pending.png' });
     const found = [linear[1]!, linear[10]!, linear[11]!];
-    expect(await replyThenView(p, 2, found)).toEqual({ rows: sub(found), graph: false, gap: 0, empty: '' });
+    expect(await replyThenView(p, 2, found)).toEqual({ rows: sub(found), graph: true, gap: full.gap, empty: '' }); // filters keep the graph
 
     // Clear filters (from the empty state).
     await p.locator('input.search').fill('nothing');
     await p.locator('input.search').press('Enter');
-    expect(await view(p)).toEqual({ rows: sub(found), graph: false, gap: 0, empty: '' }); // an empty reply's empty state waits for the reply too
+    expect(await view(p)).toEqual({ rows: sub(found), graph: true, gap: full.gap, empty: '' }); // an empty reply's empty state waits for the reply too
     const empty = await replyThenView(p, 3, []);
     expect(empty).toEqual({ rows: [], graph: false, gap: 0, empty: 'No commits match the filters. Clear filters' });
     await p.locator('.clear-filters').click();
@@ -2105,10 +2105,11 @@ test.describe('one-step filter repaint', () => {
     expect((await lastLoad(p)).filter).toEqual({ authors: ['Alice'] });
     expect(await view(p)).toEqual(full);
     const alice = linear.filter((c) => c.authorName === 'Alice');
-    expect(await replyThenView(p, 5, alice)).toEqual({ rows: sub(alice).slice(0, full.rows.length), graph: false, gap: 0, empty: '' });
-    // ✕ brings the graph back with the reply, not before.
+    const aliceView = await replyThenView(p, 5, alice);
+    expect(aliceView).toEqual({ rows: sub(alice).slice(0, full.rows.length), graph: true, gap: full.gap, empty: '' });
+    // ✕: the rows come back with the reply, not before.
     await p.locator('.user-filter .dropdown-clear').click();
-    expect(await view(p)).toMatchObject({ graph: false, gap: 0 });
+    expect(await view(p)).toEqual(aliceView);
     expect(await replyThenView(p, 6, linear)).toEqual(full);
 
     // Branch: the graph stays, the rows change with the reply.
@@ -2128,8 +2129,66 @@ test.describe('one-step filter repaint', () => {
     await p.locator('input.search').press('Enter');
     const three = [linear[3]!];
     const latest = await replyThenView(p, 9, three);
-    expect(latest).toMatchObject({ rows: sub(three), graph: false, gap: 0 });
+    expect(latest).toMatchObject({ rows: sub(three), graph: true, gap: full.gap });
     expect(await replyThenView(p, 8, [linear[2]!, linear[20]!])).toEqual(latest);
     expect(await replyThenView(p, 1, linear)).toEqual(latest);
+  });
+});
+
+test.describe('graph for filtered results', () => {
+  const setup = async (p: import('@playwright/test').Page, state: unknown) => {
+    await p.addInitScript((s) => {
+      const w = window as unknown as { acquireVsCodeApi: unknown };
+      w.acquireVsCodeApi = () => ({
+        postMessage: () => {},
+        getState: () => JSON.parse(sessionStorage.getItem('state') ?? 'null') ?? s,
+        setState: (st: unknown) => sessionStorage.setItem('state', JSON.stringify(st)),
+      });
+    }, state);
+    await p.setViewportSize({ width: 1000, height: 300 });
+    await p.goto(page);
+  };
+  const at = (i: number, hash: string, graphParents: [string, boolean][], subject: string): Commit => ({
+    ...commits[i]!, hash: hash.repeat(40), parents: ['9'.repeat(40)], subject,
+    graphParents: graphParents.map(([h, broken]) => ({ hash: h.repeat(40), broken })),
+  });
+  // M's sides both skip hidden commits; B's parent A is real; F skips hidden commits down to A.
+  const filtered = [
+    at(0, 'm', [['b', true], ['f', true]], 'Merge (sides hidden)'),
+    at(1, 'b', [['a', false]], 'B, real child of A'),
+    at(2, 'f', [['a', true]], 'F, hidden commits below'),
+    at(3, 'a', [], 'A, no visible ancestor'),
+  ];
+  const send = (p: import('@playwright/test').Page, c: Commit[]) =>
+    p.evaluate((m) => window.postMessage({ type: 'commits', skip: 0, limit: 1000, seq: 1, commits: m }, '*'), c);
+  /** Per row, per path: [d, stroke, dashed]. */
+  const drawn = (p: import('@playwright/test').Page) => p.locator('.row').evaluateAll((rows) => rows.map((r) =>
+    [...r.querySelectorAll('.graph path')].map((e) => [e.getAttribute('d'), e.getAttribute('stroke'), e.hasAttribute('stroke-dasharray')])));
+  const [blue, orange] = ['#4c9be8', '#e8a33d'];
+
+  test('broken edges are dashed in their lane colour on every row they pass; real-parent edges are solid; graph shows under text and user filters', async ({ page: p }) => {
+    for (const filter of [{ text: 'hidden' }, { authors: ['Alice'] }, { text: 'x', authors: ['Alice'], branches: ['refs/heads/main'] }]) {
+      await p.evaluate(() => sessionStorage.clear()).catch(() => {}); // nothing to clear before the first page
+      await setup(p, { filter });
+      await send(p, filtered);
+      await expect(p.locator('.row')).toHaveCount(4);
+      await expect(p.locator('input.search')).toHaveValue(filter.text ?? ''); // the filter is really on
+      await expect(p.locator('.user-filter .dropdown-button')).toHaveText(filter.authors ? 'User: Alice' : 'User');
+      await expect(p.locator('.row .graph').first()).toBeVisible();
+      await expect(p.locator('.head-graph')).toBeVisible();
+      expect(await drawn(p)).toEqual([
+        [['M6 11L6 22', blue, true], ['M6 11L18 22', orange, true]],
+        [['M6 0L6 11', blue, true], ['M18 0L18 22', orange, true], ['M6 11L6 22', blue, false]],
+        [['M6 0L6 22', blue, false], ['M18 0L18 11', orange, true], ['M18 11L18 22', orange, true]],
+        [['M6 0L6 11', blue, false], ['M18 0L6 11', orange, true]],
+      ]);
+    }
+    await p.screenshot({ path: 'test-results/screenshots/007-filtered-graph.png' });
+
+    // Unticking Graph in Columns still hides it under a filter.
+    await p.locator('.column-chooser .dropdown-button').click();
+    await p.locator('.column-chooser input[value="graph"]').click();
+    await expect(p.locator('.row .graph').first()).toBeHidden();
+    await expect(p.locator('.head-graph')).toBeHidden();
   });
 });

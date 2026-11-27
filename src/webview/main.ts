@@ -99,6 +99,7 @@ function graphCell(g: GraphRow, isHead: boolean): Element {
     const path = document.createElementNS(SVG, 'path');
     path.setAttribute('d', `M${x(l.x1)} ${l.y1 * ROW_HEIGHT}L${x(l.x2)} ${l.y2 * ROW_HEIGHT}`);
     path.setAttribute('stroke', PALETTE[l.color % PALETTE.length]!);
+    if (l.broken) path.setAttribute('stroke-dasharray', '3 2'); // hidden commits in between
     svg.append(path);
   }
   const node = document.createElementNS(SVG, 'circle');
@@ -261,8 +262,6 @@ function setText(value: string): void {
   layout.filter = { ...layout.filter, text };
   applyFilter();
 }
-
-const noGraph = () => !!(layout.filter?.text || layout.filter?.authors?.length);
 
 /** Saves the filter, relabels the toolbar and reloads from the first page. The list changes only when the reply arrives (one repaint). */
 function applyFilter(): void {
@@ -762,7 +761,6 @@ export function render(root: HTMLElement, msg: Message): void {
   const list = existing ?? build(root);
   // Every list-level change for a filter lands here, with the rows, so a filter change repaints once.
   listFiltered = filtered();
-  list.parentElement!.classList.toggle('no-graph', noGraph()); // a text- or user-filtered list's commits aren't connected; a branch filter keeps the graph
   renderNotice(root);
   list.querySelector<HTMLElement>('.spacer')!.style.height = `${commits.length * ROW_HEIGHT}px`;
   renderRows(list);

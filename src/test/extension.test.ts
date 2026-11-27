@@ -236,6 +236,23 @@ suite('webview message handling', () => {
     }
   });
 
+  test('loadCommits with an author filter gives graphParents: a broken edge past a hidden commit, none below the oldest', async () => {
+    const as = (name: string) => (...args: string[]) =>
+      execFileSync('git', ['-c', `user.name=${name}`, '-c', 'user.email=g@t', ...args], { cwd: repoDir() }).toString().trim();
+    const tree = as('t')('rev-parse', 'HEAD^{tree}');
+    const g1 = as('Graph Probe')('commit-tree', tree, '-p', 'HEAD', '-m', 'g1');
+    const hidden = as('t')('commit-tree', tree, '-p', g1, '-m', 'hidden');
+    const g2 = as('Graph Probe')('commit-tree', tree, '-p', hidden, '-m', 'g2');
+    as('t')('update-ref', 'refs/heads/integration-graph', g2);
+    try {
+      const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { authors: ['Graph Probe'] } });
+      assert.deepStrictEqual(got.map((c) => [c.hash, c.graphParents]), [[g2, [{ hash: g1, broken: true }]], [g1, []]]);
+      assert.deepStrictEqual(got[0]!.parents, [hidden]);
+    } finally {
+      as('t')('update-ref', '-d', 'refs/heads/integration-graph');
+    }
+  });
+
   test('an error kind thrown by a command survives executeCommand and reaches the webview', async () => {
     const cmd = vscode.commands.registerCommand('stagehand.test.throwNotRepo', () => {
       throw gitError('not-repo');
