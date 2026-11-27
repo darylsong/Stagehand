@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Commit, Ref } from '../core/git';
 import type { ToWebview } from '../core/protocol';
-import { createHistoryModel, type Command, type Layout } from './historyModel';
+import { createHistoryModel, type Command, type Layout, type MenuItem } from './historyModel';
 
 const hash = (i: number) => i.toString(16).padStart(40, '0');
 /** A linear chain of n commits, newest first; the last is a root unless `tail` names its parent. */
@@ -85,19 +85,6 @@ describe('History list model', () => {
     m.receive(snapshot(chain(1499), { seq: 2, limit: 1500 }));
     expect(m.view().done).toBe(true);
     expect(m.act({ type: 'visible', first: 1450, last: 1499 }).posts).toEqual([]);
-  });
-
-  it('a reply with an older seq is ignored', () => {
-    const m = started();
-    m.receive(snapshot(chain(25)));
-    m.act({ type: 'filter', filter: { text: 'a' } }); // seq 2
-    m.act({ type: 'filter', filter: { text: 'b' } }); // seq 3
-    m.receive(snapshot(chain(3), { seq: 3, appliedFilter: { text: 'b' } }));
-    const before = m.view();
-    m.receive(snapshot(chain(7), { seq: 2, refs: [main], appliedFilter: { text: 'a' }, stopped: { op: 'revert', at: hash(0) } }));
-    m.receive({ type: 'commits', skip: 0, limit: 1000, seq: 2, commits: chain(9) });
-    expect(m.view()).toMatchObject({ commits: before.commits, refs: [], stopped: undefined, filter: { text: 'b' } });
-    expect(m.view().commits).toHaveLength(3);
   });
 
   it('the selection, by hash, survives a refresh and the snapshot that answers it', () => {
@@ -264,15 +251,281 @@ describe('History list model', () => {
     expect(plain.view().layout).toEqual({ paneWidth: 300 });
   });
 
-  it('a refusal shows until the next first page, unless that page answers a watcher refresh', () => {
-    const m = started();
-    m.receive(snapshot(chain(3)));
-    m.receive({ type: 'refusal', message: 'no' });
-    m.receive({ type: 'refresh', external: true });
-    m.receive(snapshot(chain(3), { seq: 2 }));
-    expect(m.view().refusal).toBe('no');
-    m.receive({ type: 'refresh' });
-    m.receive(snapshot(chain(3), { seq: 3 }));
-    expect(m.view().refusal).toBeUndefined();
+  const details = (c: Commit, message = c.subject): ToWebview => ({ type: 'details', details: { ...c, message } });
+  const requests = (h: string) => [{ type: 'commitDetails', hash: h }, { type: 'changedFiles', hash: h }, { type: 'branchesContaining', hash: h }];
+  const shown = (c: Commit[]) => { const m = started(); m.receive(snapshot(c)); return m; };
+
+  describe('selection basics', () => {
+    it('a click posts the commit\'s details, files and branches requests; Down does the same for the next row', () => {
+      const m = shown(chain(25));
+      expect(m.act({ type: 'select', index: 0 }).posts).toEqual(requests(hash(0)));
+      expect(m.act({ type: 'select', index: 0 }).posts).toEqual([]); // already the selection
+      expect(m.act({ type: 'move', step: 1 }).posts).toEqual(requests(hash(1)));
+      expect([...m.view().selected]).toEqual([1]);
+      expect(m.act({ type: 'move', step: -1 }).posts).toEqual(requests(hash(0)));
+    });
+
+    it('a late details reply (or error) for a commit no longer selected is dropped', () => {
+      const c = chain(25);
+      const m = shown(c);
+      m.act({ type: 'select', index: 0 });
+      m.act({ type: 'move', step: 1 });
+      m.receive(details(c[0]!, 'stale'));
+      m.receive({ type: 'details', hash: hash(0), error: 'stale' });
+      expect(m.view().pane).toEqual({ kind: 'empty' });
+      m.receive(details(c[1]!, 'C1\n\nbody'));
+      expect(m.view().pane).toMatchObject({ kind: 'details', details: { hash: hash(1), message: 'C1\n\nbody' } });
+      m.receive(details(c[0]!, 'stale'));
+      expect(m.view().pane).toMatchObject({ details: { hash: hash(1) } });
+    });
+
+    it('a late changedFiles reply for another commit is dropped', () => {
+      const m = shown(chain(25));
+      m.act({ type: 'select', index: 2 });
+      m.receive({ type: 'changedFiles', hash: hash(1), files: [{ status: 'A', path: 'old.ts', binary: false }] });
+      expect(m.view().files).toBeUndefined();
+      m.receive({ type: 'changedFiles', hash: hash(2), files: [{ status: 'M', path: 'a.ts', binary: false }] });
+      expect(m.view().files).toEqual({ hash: hash(2), files: [{ status: 'M', path: 'a.ts', binary: false }] });
+    });
+  });
+
+  describe('branches', () => {
+    it('a late branches reply is dropped; the current one shows, collapsed; Show/Hide toggles it', () => {
+      const c = chain(25);
+      const m = shown(c);
+      m.act({ type: 'select', index: 0 });
+      m.act({ type: 'select', index: 1 });
+      m.receive(details(c[1]!));
+      m.receive({ type: 'branches', hash: hash(0), branches: ['stale'] });
+      expect(m.view().pane).toMatchObject({ kind: 'details', showBranches: false });
+      expect(m.view().pane).not.toHaveProperty('branches.names');
+      m.receive({ type: 'branches', hash: hash(1), branches: ['main', 'feature'] });
+      expect(m.view().pane).toMatchObject({ branches: { names: ['main', 'feature'] }, showBranches: false });
+      m.act({ type: 'toggleBranches' });
+      expect(m.view().pane).toMatchObject({ showBranches: true });
+      m.act({ type: 'toggleBranches' });
+      expect(m.view().pane).toMatchObject({ showBranches: false });
+      // A dropped reply isn't kept for later either.
+      m.receive({ type: 'branches', hash: hash(0), branches: ['stale'] });
+      m.act({ type: 'select', index: 0 });
+      m.receive(details(c[0]!));
+      expect(m.view().pane).toMatchObject({ kind: 'details', details: { hash: hash(0) } });
+      expect(m.view().pane).not.toHaveProperty('branches.names');
+    });
+
+    it('a branches reply that beats the details reply still shows once the details arrive', () => {
+      const c = chain(25);
+      const m = shown(c);
+      m.act({ type: 'select', index: 2 });
+      m.receive({ type: 'branches', hash: hash(2), branches: ['main'] });
+      m.receive(details(c[2]!));
+      expect(m.view().pane).toMatchObject({ kind: 'details', branches: { names: ['main'] } });
+    });
+  });
+
+  describe('multi-select', () => {
+    it('Ctrl toggles a row in and out; Shift selects the range from the anchor; Shift+Arrow extends it', () => {
+      const m = shown(chain(25));
+      m.act({ type: 'select', index: 1 });
+      m.act({ type: 'select', index: 3, meta: true });
+      expect(selectedHashes(m)).toEqual([hash(1), hash(3)]);
+      m.act({ type: 'select', index: 1, meta: true });
+      expect(selectedHashes(m)).toEqual([hash(3)]);
+      m.act({ type: 'select', index: 1, meta: true });
+      expect(selectedHashes(m)).toEqual([hash(1), hash(3)]);
+      // The anchor is the last clicked row (1); Shift replaces the selection with the range.
+      expect(m.act({ type: 'select', index: 4, shift: true }).posts).toEqual([{ type: 'changedFiles', hashes: [1, 2, 3, 4].map(hash) }]);
+      expect(selectedHashes(m)).toEqual([1, 2, 3, 4].map(hash));
+      expect(m.view().pane).toEqual({ kind: 'count', n: 4 });
+      expect(m.act({ type: 'move', step: 1, shift: true }).posts).toEqual([{ type: 'changedFiles', hashes: [1, 2, 3, 4, 5].map(hash) }]);
+      m.act({ type: 'move', step: -1, shift: true });
+      expect(m.act({ type: 'move', step: -1, shift: true }).posts).toEqual([{ type: 'changedFiles', hashes: [1, 2, 3].map(hash) }]);
+      expect(m.view().pane).toEqual({ kind: 'count', n: 3 });
+      // A plain click goes back to one commit.
+      expect(m.act({ type: 'select', index: 2 }).posts).toEqual(requests(hash(2)));
+    });
+
+    it('a late combined reply is dropped; a combined open-diff posts the newest hash', () => {
+      const m = shown(chain(25));
+      m.act({ type: 'select', index: 1 });
+      m.act({ type: 'select', index: 4, shift: true });
+      m.act({ type: 'move', step: -1, shift: true });
+      const file = { status: 'M' as const, path: 'README.md', binary: false, base: hash(4), target: hash(1) };
+      m.receive({ type: 'changedFiles', hash: [1, 2, 3, 4].map(hash), files: [file] });
+      expect(m.view().files).toBeUndefined();
+      expect(m.act({ type: 'openDiff', file, preview: true }).posts).toEqual([]);
+      m.receive({ type: 'changedFiles', hash: [1, 2, 3].map(hash), files: [file] });
+      expect(m.view().files?.files).toEqual([file]);
+      expect(m.act({ type: 'openDiff', file, preview: true }).posts).toEqual([{ type: 'openDiff', hash: hash(1), file, preview: true }]);
+    });
+  });
+
+  describe('menus', () => {
+    const merged = chain(25).map((c, i) => (i === 4 ? { ...c, parents: [hash(5), hash(9)] } : c));
+    const label = (m: ReturnType<typeof createHistoryModel>, command: Command) =>
+      m.view().menu.find((i) => i !== 'separator' && i.command === command) as Exclude<MenuItem, 'separator'>;
+
+    it('Revert and Cherry-Pick: one commit or "N Commits", posting hashes in list order; a merge disables them', () => {
+      const m = shown(merged);
+      m.act({ type: 'select', index: 1 });
+      expect(label(m, 'revert')).toEqual({ command: 'revert', label: 'Revert Commit', enabled: true });
+      expect(label(m, 'cherryPick')).toEqual({ command: 'cherryPick', label: 'Cherry-Pick', enabled: true });
+      m.act({ type: 'select', index: 3, meta: true });
+      m.act({ type: 'select', index: 2, meta: true });
+      expect(label(m, 'revert')).toEqual({ command: 'revert', label: 'Revert 3 Commits', enabled: true });
+      expect(label(m, 'cherryPick')).toEqual({ command: 'cherryPick', label: 'Cherry-Pick 3 Commits', enabled: true });
+      expect(m.act({ type: 'command', command: 'revert' }).posts).toEqual([{ type: 'revert', hashes: [1, 2, 3].map(hash) }]);
+      expect(m.act({ type: 'command', command: 'cherryPick' }).posts).toEqual([{ type: 'cherryPick', hashes: [1, 2, 3].map(hash) }]);
+      expect(selectedHashes(m)).toEqual([1, 2, 3].map(hash)); // the command keeps the selection
+      m.act({ type: 'select', index: 4, meta: true });
+      expect(label(m, 'revert')).toEqual({ command: 'revert', label: 'Revert 4 Commits', enabled: false });
+      expect(label(m, 'cherryPick')).toEqual({ command: 'cherryPick', label: 'Cherry-Pick 4 Commits', enabled: false });
+      expect(m.act({ type: 'command', command: 'revert' }).posts).toEqual([]);
+      m.act({ type: 'select', index: 4 });
+      expect(label(m, 'revert')).toEqual({ command: 'revert', label: 'Revert Commit', enabled: false });
+      expect(label(m, 'cherryPick')).toEqual({ command: 'cherryPick', label: 'Cherry-Pick', enabled: false });
+      expect(m.act({ type: 'command', command: 'cherryPick' }).posts).toEqual([]);
+    });
+
+    it('two selected: Checkout, Compare with Local, Reset, New Branch and New Tag are disabled and post nothing', () => {
+      const m = shown(chain(25));
+      m.act({ type: 'select', index: 2 });
+      for (const c of ['checkout', 'compareWithLocal', 'reset', 'newBranch', 'newTag'] as const) {
+        expect(label(m, c).enabled).toBe(true);
+        expect(m.act({ type: 'command', command: c }).posts).toEqual([{ type: c, hash: hash(2) }]);
+      }
+      m.act({ type: 'select', index: 3, shift: true });
+      for (const c of ['checkout', 'compareWithLocal', 'reset', 'newBranch', 'newTag'] as const) {
+        expect(label(m, c).enabled).toBe(false);
+        expect(m.act({ type: 'command', command: c }).posts).toEqual([]);
+      }
+    });
+
+    it('after a cherry-pick the refresh keeps the selection though the picked commits push it down', () => {
+      const m = shown(merged);
+      m.act({ type: 'select', index: 1 });
+      m.act({ type: 'select', index: 3, shift: true });
+      const picked = [0, 1, 2].map((i) => ({ ...merged[0]!, hash: `cc${i}${'0'.repeat(37)}` }));
+      m.receive({ type: 'refresh' });
+      expect(m.receive(snapshot([...picked, ...merged])).posts).toEqual([]);
+      expect(selectedHashes(m)).toEqual([1, 2, 3].map(hash));
+      expect([...m.view().selected].sort((a, b) => a - b)).toEqual([4, 5, 6]);
+    });
+
+    it('after a reset the refresh keeps the commit selected, now at the top', () => {
+      const m = shown(chain(25));
+      m.act({ type: 'select', index: 2 });
+      m.receive({ type: 'refresh' });
+      expect(m.receive(snapshot(chain(25).slice(2))).posts).toEqual([]);
+      expect([...m.view().selected]).toEqual([0]);
+      expect(selectedHashes(m)).toEqual([hash(2)]);
+    });
+  });
+
+  describe('banner and notice', () => {
+    it('stopped follows each snapshot: set, replaced by another operation, cleared when absent', () => {
+      const m = started();
+      m.receive(snapshot(chain(5), { stopped: { op: 'revert', at: hash(3) } }));
+      expect(m.view().stopped).toEqual({ op: 'revert', at: hash(3) });
+      m.receive({ type: 'refusal', message: 'error: you need to resolve your current index first' });
+      expect(m.view()).toMatchObject({ stopped: { op: 'revert', at: hash(3) }, refusal: 'error: you need to resolve your current index first' });
+      m.receive(snapshot(chain(5), { stopped: { op: 'cherry-pick', at: hash(2) } }));
+      expect(m.view().stopped).toEqual({ op: 'cherry-pick', at: hash(2) });
+      m.receive(snapshot(chain(5)));
+      expect(m.view().stopped).toBeUndefined();
+    });
+
+    it('a refusal shows until the next first page, unless that page answers a watcher refresh', () => {
+      const m = started();
+      m.receive(snapshot(chain(3)));
+      m.receive({ type: 'refusal', message: 'no' });
+      m.receive({ type: 'refresh', external: true });
+      m.receive(snapshot(chain(3), { seq: 2 }));
+      expect(m.view().refusal).toBe('no');
+      m.receive({ type: 'refresh' });
+      m.receive(snapshot(chain(3), { seq: 3 }));
+      expect(m.view().refusal).toBeUndefined();
+    });
+
+    it('after a revert the refresh keeps the selection though the reverts push it down', () => {
+      const c = chain(25);
+      const m = shown(c);
+      m.act({ type: 'select', index: 1 });
+      m.act({ type: 'select', index: 2, shift: true });
+      const reverts = [0, 1].map((i) => ({ ...c[0]!, hash: `ee${i}${'0'.repeat(37)}` }));
+      m.receive({ type: 'refresh' });
+      expect(m.receive(snapshot([...reverts, ...c])).posts).toEqual([]);
+      expect(selectedHashes(m)).toEqual([hash(1), hash(2)]);
+      expect([...m.view().selected].sort((a, b) => a - b)).toEqual([3, 4]);
+    });
+  });
+
+  describe('Go to Child/Parent', () => {
+    // 0 C → B; 1 M merges A (first parent) and X; 2 X → B; 3 A → B; 4 B → R; 5 R is the root.
+    const parents = [[4], [3, 2], [4], [4], [5], []];
+    const graphed = chain(6).map((c, i) => ({ ...c, parents: parents[i]!.map(hash) }));
+    const go = (m: ReturnType<typeof createHistoryModel>, command: 'child' | 'parent') => {
+      m.act({ type: 'command', command });
+      return [...m.view().selected];
+    };
+
+    it('a merge goes to its first parent; a commit with several children goes to the nearest row above', () => {
+      const m = shown(graphed);
+      m.act({ type: 'select', index: 1 });
+      expect(go(m, 'parent')).toEqual([3]); // A, not X right below the merge
+      expect(m.view().reveal).toEqual({ index: 3 });
+      expect(go(m, 'parent')).toEqual([4]);
+      expect(go(m, 'child')).toEqual([3]); // B's children are A, X and C: A is the nearest
+      expect(go(m, 'child')).toEqual([1]);
+    });
+
+    it('the root has no parent; the top row has no loaded child; two selected disable both', () => {
+      const m = shown(graphed);
+      m.act({ type: 'select', index: 5 });
+      expect(m.view().menu).toContainEqual({ command: 'parent', label: 'Go to Parent Commit', enabled: false });
+      expect(m.act({ type: 'command', command: 'parent' }).posts).toEqual([]);
+      expect(go(m, 'parent')).toEqual([5]);
+      expect(go(m, 'child')).toEqual([4]);
+      m.act({ type: 'select', index: 0 });
+      expect(m.view().menu).toContainEqual({ command: 'child', label: 'Go to Child Commit', enabled: false });
+      expect(m.view().menu).toContainEqual({ command: 'parent', label: 'Go to Parent Commit', enabled: true });
+      expect(go(m, 'child')).toEqual([0]);
+      m.act({ type: 'select', index: 4 });
+      m.act({ type: 'select', index: 3, shift: true });
+      expect(m.view().menu).toContainEqual({ command: 'child', label: 'Go to Child Commit', enabled: false });
+      expect(m.view().menu).toContainEqual({ command: 'parent', label: 'Go to Parent Commit', enabled: false });
+      expect(m.act({ type: 'command', command: 'parent' }).posts).toEqual([]);
+      expect(m.act({ type: 'command', command: 'child' }).posts).toEqual([]);
+      expect(m.view().selected.size).toBe(2);
+    });
+  });
+
+  describe('search', () => {
+    it('the selection is kept for the commits the search still lists', () => {
+      const c = chain(25);
+      const m = shown(c);
+      m.act({ type: 'select', index: 2 });
+      m.act({ type: 'select', index: 5, meta: true });
+      expect(m.act({ type: 'filter', filter: { text: 'C' } }).posts).toEqual([{ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { text: 'C' } }]);
+      // Commit 2 is still listed, commit 5 isn't: only commit 2 stays selected, and the pane follows it.
+      expect(m.receive(snapshot([c[1]!, c[2]!, c[3]!], { seq: 2, appliedFilter: { text: 'C' } })).posts).toEqual(requests(hash(2)));
+      expect([...m.view().selected]).toEqual([1]);
+      expect(selectedHashes(m)).toEqual([hash(2)]);
+    });
+  });
+
+  describe('stale replies', () => {
+    it('a reply with an older seq is ignored', () => {
+      const m = started();
+      m.receive(snapshot(chain(25)));
+      m.act({ type: 'filter', filter: { text: 'a' } }); // seq 2
+      m.act({ type: 'filter', filter: { text: 'b' } }); // seq 3
+      m.receive(snapshot(chain(3), { seq: 3, appliedFilter: { text: 'b' } }));
+      const before = m.view();
+      m.receive(snapshot(chain(7), { seq: 2, refs: [main], appliedFilter: { text: 'a' }, stopped: { op: 'revert', at: hash(0) } }));
+      m.receive({ type: 'commits', skip: 0, limit: 1000, seq: 2, commits: chain(9) });
+      expect(m.view()).toMatchObject({ commits: before.commits, refs: [], stopped: undefined, filter: { text: 'b' } });
+      expect(m.view().commits).toHaveLength(3);
+    });
   });
 });
