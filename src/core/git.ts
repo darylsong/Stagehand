@@ -32,10 +32,35 @@ export interface Commit {
   authorEmail: string;
   /** Strict ISO 8601. */
   authorDate: string;
-  /** Decorations with full refnames, e.g. `HEAD -> refs/heads/main`, `HEAD` (detached), `tag: refs/tags/v1`, `refs/remotes/origin/main`. */
-  refs: string[];
+  /** The commit's branches, remote branches and tags, in git's order; a detached HEAD is one `{ kind: 'head' }`. */
+  refs: Ref[];
   /** Only under a text or author filter: the nearest visible ancestors down each parent line; `broken` = hidden commits in between. */
   graphParents?: GraphParent[];
+}
+
+/**
+ * A branch, remote-tracking branch or tag: `name` is short (`main`, `origin/main`, `v1`), `full` the full ref name.
+ * `current`: the branch HEAD points to. `kind: 'head'` (name and full `HEAD`) is a detached HEAD, or the Branch dropdown's HEAD.
+ */
+export interface Ref { kind: 'branch' | 'remote' | 'tag' | 'head'; name: string; full: string; current?: true }
+
+const HEAD: Ref = { kind: 'head', name: 'HEAD', full: 'HEAD' };
+const KINDS = { heads: 'branch', remotes: 'remote', tags: 'tag' } as const;
+
+/** A full ref name as a Ref. Remotes' `HEAD` pointers (the one place they're dropped) and other refs (stash, notes) give undefined. */
+function toRef(full: string): Ref | undefined {
+  const m = /^refs\/(heads|remotes|tags)\/(.+)$/.exec(full);
+  if (!m || (m[1] === 'remotes' && m[2]!.endsWith('/HEAD'))) return undefined;
+  return { kind: KINDS[m[1] as keyof typeof KINDS], name: m[2]!, full };
+}
+
+/** git's `%D` with `--decorate=full`: `HEAD -> refs/heads/main, refs/remotes/origin/main, tag: refs/tags/v1`, or `HEAD, …` when detached. */
+function decorations(d: string): Ref[] {
+  return d.split(', ').flatMap((part): Ref[] => {
+    if (part === 'HEAD') return [HEAD];
+    const ref = toRef(part.replace(/^(HEAD -> |tag: )/, ''));
+    return !ref ? [] : part.startsWith('HEAD -> ') ? [{ ...ref, current: true }] : [ref];
+  });
 }
 
 export interface GraphParent { hash: string; broken: boolean }
@@ -84,8 +109,8 @@ export interface LogFilter { text?: string; branches?: string[]; authors?: strin
 
 const REVS = ['HEAD', '--branches', '--remotes', '--tags'];
 
-/** `HEAD`, then local branches, then remote-tracking branches, as full ref names (remotes' `HEAD` pointers dropped). Throws GitError. */
-export async function listRefs(cwd: string): Promise<string[]> {
+/** The Branch dropdown's choices: `HEAD`, then local branches, then remote-tracking branches (remotes' `HEAD` pointers dropped). Throws GitError. */
+export async function listRefs(cwd: string): Promise<Ref[]> {
   try {
     return await refNames(cwd);
   } catch (err) {
@@ -93,10 +118,10 @@ export async function listRefs(cwd: string): Promise<string[]> {
   }
 }
 
-async function refNames(cwd: string): Promise<string[]> {
+async function refNames(cwd: string): Promise<Ref[]> {
   // for-each-ref sorts by refname, so refs/heads/* come before refs/remotes/*.
   const out = await git(cwd, ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes']);
-  return ['HEAD', ...out.split('\n').filter((r) => r && !(r.startsWith('refs/remotes/') && r.endsWith('/HEAD')))];
+  return [HEAD, ...out.split('\n').flatMap((r) => toRef(r) ?? [])];
 }
 
 /** Basic-regex escape: `.[*^$\` are the characters that aren't literal in a BRE. */
@@ -128,7 +153,7 @@ export async function listAuthors(cwd: string): Promise<{ me?: string; authors: 
 /** The log's revisions: the filter's branches that still exist (also the trust boundary: nothing else reaches git), else every ref. */
 async function revisions(cwd: string, branches?: string[]): Promise<string[]> {
   if (!branches?.length) return REVS;
-  const known = new Set(await refNames(cwd));
+  const known = new Set((await refNames(cwd)).map((r) => r.full));
   const revs = branches.filter((b) => known.has(b));
   return revs.length ? revs : REVS; // every chosen branch deleted: the filter is off, as the webview will see once refs arrive
 }
@@ -213,7 +238,7 @@ export function parseLog(out: string): Commit[] {
     commits.push({
       hash, subject, authorName, authorEmail, authorDate,
       parents: parents ? parents.split(' ') : [],
-      refs: refs ? refs.split(', ') : [],
+      refs: refs ? decorations(refs) : [],
     });
   }
   return commits;
@@ -254,11 +279,7 @@ export interface ChangedFile {
 export async function branchesContaining(cwd: string, hash: string): Promise<string[]> {
   if (!/^[0-9a-f]{4,64}$/i.test(hash)) throw new Error(`Not a commit hash: ${hash}`);
   const out = await git(cwd, ['branch', '-a', '--contains', hash, '--format=%(refname)']);
-  return out.split('\n').flatMap((r) => {
-    if (r.startsWith('refs/heads/')) return [r.slice('refs/heads/'.length)];
-    if (r.startsWith('refs/remotes/') && !r.endsWith('/HEAD')) return [r.slice('refs/remotes/'.length)];
-    return []; // blank line, detached HEAD
-  });
+  return out.split('\n').flatMap((r) => toRef(r)?.name ?? []); // blank lines and a detached HEAD give nothing
 }
 
 /** Files a commit changed: against its first parent, or everything as added for a root commit. Renames detected. */

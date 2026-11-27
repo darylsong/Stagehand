@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { ChangedFile, Commit, CommitDetails } from '../core/git';
+import type { ChangedFile, Commit, CommitDetails, Ref } from '../core/git';
 import { CHERRY_PICK_DIRTY, gitError, REVERT_DIRTY, STASH_KEPT } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 import { askRefName, askResetMode, checkout, editCommitMessage, handleMessage, historyView, repoDir, undoCommit, watchRepo, webviewHtml } from '../extension/extension';
@@ -138,7 +138,7 @@ suite('webview message handling', () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
     assert.strictEqual(replies.length, 3);
-    assert.deepStrictEqual(replies[1], { type: 'refs', refs: ['HEAD', 'refs/heads/integration-branch'] }); // a first page also sends the refs
+    assert.deepStrictEqual(replies[1], { type: 'refs', refs: [{ kind: 'head', name: 'HEAD', full: 'HEAD' }, { kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch' }] }); // a first page also sends the refs
     assert.deepStrictEqual((replies[2] as { type: string; authors: string[] }).authors, ['t']); // and the authors
     assert.strictEqual((replies[2] as { type: string }).type, 'authors');
     const reply = replies[0] as { type: string; skip: number; limit: number; commits: Commit[] };
@@ -146,8 +146,8 @@ suite('webview message handling', () => {
     assert.strictEqual(reply.skip, 0);
     assert.strictEqual(reply.limit, 1000); // the webview tells "end of history" from a reply shorter than its limit
     assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['modify', 'init']);
-    // Labels and the HEAD marker reach the webview as refs.
-    assert.deepStrictEqual(reply.commits.map((c) => c.refs), [['HEAD -> refs/heads/integration-branch'], []]);
+    // Labels and the HEAD marker reach the webview as structured refs: the tip carries the current branch.
+    assert.deepStrictEqual(reply.commits.map((c) => c.refs), [[{ kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch', current: true }], []]);
   });
 
   test('loadCommits includes commits reachable only from a remote-tracking branch or only from a tag', async () => {
@@ -162,8 +162,8 @@ suite('webview message handling', () => {
       await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
       const { commits } = replies[0] as { commits: Commit[] };
       const refsOf = (hash: string) => commits.find((c) => c.hash === hash)?.refs;
-      assert.deepStrictEqual(refsOf(remoteOnly), ['refs/remotes/origin/integration-remote']);
-      assert.deepStrictEqual(refsOf(tagOnly), ['tag: refs/tags/integration-tag-only']);
+      assert.deepStrictEqual(refsOf(remoteOnly), [{ kind: 'remote', name: 'origin/integration-remote', full: 'refs/remotes/origin/integration-remote' }]);
+      assert.deepStrictEqual(refsOf(tagOnly), [{ kind: 'tag', name: 'integration-tag-only', full: 'refs/tags/integration-tag-only' }]);
       assert.strictEqual(commits.length, 4);
     } finally {
       git('update-ref', '-d', 'refs/remotes/origin/integration-remote');
@@ -214,8 +214,10 @@ suite('webview message handling', () => {
     git('update-ref', 'refs/heads/integration-side', side);
     git('update-ref', 'refs/remotes/origin/integration-side', side);
     try {
-      const refs = await vscode.commands.executeCommand<string[]>('stagehand.history.refs');
-      assert.deepStrictEqual(refs, ['HEAD', 'refs/heads/integration-branch', 'refs/heads/integration-side', 'refs/remotes/origin/integration-side']);
+      const refs = await vscode.commands.executeCommand<Ref[]>('stagehand.history.refs');
+      assert.deepStrictEqual(refs.map((r) => [r.kind, r.full]), [
+        ['head', 'HEAD'], ['branch', 'refs/heads/integration-branch'], ['branch', 'refs/heads/integration-side'], ['remote', 'refs/remotes/origin/integration-side'],
+      ]);
       for (const branch of ['integration-branch', 'integration-side']) {
         const got = await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', { filter: { branches: [`refs/heads/${branch}`] } });
         assert.deepStrictEqual(got.map((c) => c.hash), git('rev-list', '--topo-order', branch).split('\n'), branch);
@@ -631,11 +633,11 @@ suite('checkout', () => {
     const replies: ToWebview[] = [];
     await handleMessage({ type: 'checkout', hash: init.hash }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'refresh' }]);
-    assert.deepStrictEqual(await refs(), { [init.hash]: ['HEAD'], [modify.hash]: ['refs/heads/integration-branch'] });
+    assert.deepStrictEqual(await refs(), { [init.hash]: [{ kind: 'head', name: 'HEAD', full: 'HEAD' }], [modify.hash]: [{ kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch' }] });
     const again: ToWebview[] = [];
     await handleMessage({ type: 'checkout', hash: modify.hash }, (r) => again.push(r));
     assert.deepStrictEqual(again, [{ type: 'refresh' }]);
-    assert.deepStrictEqual(await refs(), { [init.hash]: [], [modify.hash]: ['HEAD -> refs/heads/integration-branch'] });
+    assert.deepStrictEqual(await refs(), { [init.hash]: [], [modify.hash]: [{ kind: 'branch', name: 'integration-branch', full: 'refs/heads/integration-branch', current: true }] });
   });
 
   test('a refused checkout message posts nothing', async () => {

@@ -1,10 +1,17 @@
 import { expect, test } from '@playwright/test';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import type { ChangedFile, Commit, ErrorKind } from '../core/git';
+import type { ChangedFile, Commit, ErrorKind, Ref } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 
 const page = pathToFileURL(resolve('out/webview/index.html')).href;
+
+// Refs as core sends them.
+const HEAD: Ref = { kind: 'head', name: 'HEAD', full: 'HEAD' };
+const branch = (name: string): Ref => ({ kind: 'branch', name, full: `refs/heads/${name}` });
+const current = (name: string): Ref => ({ ...branch(name), current: true });
+const remote = (name: string): Ref => ({ kind: 'remote', name, full: `refs/remotes/${name}` });
+const tag = (name: string): Ref => ({ kind: 'tag', name, full: `refs/tags/${name}` });
 
 const commits: Commit[] = Array.from({ length: 25 }, (_, i) => ({
   hash: `${String(i).padStart(2, '0')}${'abcdef0123456789'.repeat(3)}abcdef01`,
@@ -19,6 +26,14 @@ const commits: Commit[] = Array.from({ length: 25 }, (_, i) => ({
 /** Waits two frames, so ResizeObserver callbacks (the column hiding) have run. */
 /** Posts a message to the webview, as the extension would. */
 const toWebview = (p: import('@playwright/test').Page, msg: ToWebview) => p.evaluate((m) => window.postMessage(m, '*'), msg);
+/**
+ * Reloads keeping the webview state. Chromium commits sessionStorage writes asynchronously, so a plain reload right after
+ * a save can still read the state a setup's init script seeded; this re-seeds the current state after that script.
+ */
+const reloadKeepingState = async (p: import('@playwright/test').Page) => {
+  await p.addInitScript((st) => st !== null && sessionStorage.setItem('state', st), await p.evaluate(() => sessionStorage.getItem('state')));
+  await p.reload();
+};
 const settled = (p: import('@playwright/test').Page) => p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
 test('renders a page of commits', async ({ page: p }) => {
@@ -53,18 +68,18 @@ test('rows show branch and tag labels as icons + the first name, and mark the HE
   const labelled = commits.slice(0, 5).map((c, i) => ({
     ...c,
     refs: [
-      ['HEAD -> refs/heads/main', 'refs/remotes/origin/main', 'refs/remotes/origin/HEAD'],
-      ['refs/heads/feature', 'tag: refs/tags/v1'], [], ['HEAD', 'tag: refs/tags/v0.9'], ['refs/remotes/origin/chore/x'],
+      [current('main'), remote('origin/main')],
+      [branch('feature'), tag('v1')], [], [HEAD, tag('v0.9')], [remote('origin/chore/x')],
     ][i]!,
   }));
   await p.goto(page);
   await toWebview(p, { type: 'commits', skip: 0, commits: labelled });
   const rows = p.locator('.row');
   const kinds = (i: number) => rows.nth(i).locator('.ref').evaluateAll((els) => els.map((e) => e.getAttribute('class')));
-  expect(await kinds(0)).toEqual(['ref ref-head', 'ref ref-local', 'ref ref-remote']); // origin/HEAD dropped
+  expect(await kinds(0)).toEqual(['ref ref-head', 'ref ref-branch', 'ref ref-remote']); // the current branch gets the HEAD marker
   await expect(rows.nth(0).locator('.ref-name')).toHaveText('main');
   await expect(rows.nth(0).locator('.refs')).toHaveAttribute('title', 'HEAD, main, origin/main');
-  expect(await kinds(1)).toEqual(['ref ref-local', 'ref ref-tag']);
+  expect(await kinds(1)).toEqual(['ref ref-branch', 'ref ref-tag']);
   await expect(rows.nth(1).locator('.ref-name')).toHaveText('feature');
   await expect(rows.nth(2).locator('.ref')).toHaveCount(0);
   // Detached: bare HEAD.
@@ -79,9 +94,10 @@ test('rows show branch and tag labels as icons + the first name, and mark the HE
     const s = getComputedStyle(e.firstElementChild!);
     return [s.fill, s.stroke].join();
   });
-  const looks = await Promise.all(['.ref-head', '.ref-local', '.ref-remote', '.ref-tag'].map(look));
+  const looks = await Promise.all(['.ref-head', '.ref-branch', '.ref-remote', '.ref-tag'].map(look));
   expect(new Set(looks).size).toBe(4);
   await p.screenshot({ path: 'test-results/screenshots/labels.png' });
+  await p.screenshot({ path: 'test-results/screenshots/009-refs.png' }); // labels from core's Ref values
 });
 
 test.describe('fixed clock, en-US, UTC', () => {
@@ -106,8 +122,8 @@ test('narrow widths: columns line up, labels never cover the subject, author hid
   const mixed = commits.slice(0, 6).map((c, i) => ({
     ...c,
     subject: i % 2 ? 'A rather long subject line that will need to be truncated somewhere' : c.subject,
-    refs: i === 0 ? ['HEAD -> refs/heads/chore/sdk-airgile-bumps', 'refs/remotes/origin/chore/sdk-airgile-bumps']
-      : i === 2 ? ['refs/remotes/origin/feature/identity-platform-auth'] : [],
+    refs: i === 0 ? [current('chore/sdk-airgile-bumps'), remote('origin/chore/sdk-airgile-bumps')]
+      : i === 2 ? [remote('origin/feature/identity-platform-auth')] : [],
     parents: i === 4 ? ['a', 'b'] : [],
   }));
   await p.goto(page);
@@ -233,7 +249,7 @@ test.describe('details pane, en-US, UTC', () => {
       w.acquireVsCodeApi = () => ({ postMessage: (m: ToExtension) => w.posted.push(m) });
     });
     await p.goto(page);
-    const labelled = commits.map((c, i) => (i === 1 ? { ...c, refs: ['HEAD -> refs/heads/main', 'refs/remotes/origin/main', 'tag: refs/tags/v1.0'] } : c));
+    const labelled = commits.map((c, i) => (i === 1 ? { ...c, refs: [current('main'), remote('origin/main'), tag('v1.0')] } : c));
     await toWebview(p, { type: 'commits', skip: 0, commits: labelled });
     const posted = () => p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted);
     const send = (m: ToWebview) => toWebview(p, m);
@@ -259,7 +275,7 @@ test.describe('details pane, en-US, UTC', () => {
     // Labels: the row's icons, one per ref, each with its name.
     const refs = pane.locator('.detail-ref');
     await expect(refs.locator('.ref-name')).toHaveText(['HEAD', 'main', 'origin/main', 'v1.0']);
-    await expect(refs.locator('svg')).toHaveClass(['ref ref-head', 'ref ref-local', 'ref ref-remote', 'ref ref-tag']);
+    await expect(refs.locator('svg')).toHaveClass(['ref ref-head', 'ref ref-branch', 'ref ref-remote', 'ref ref-tag']);
     const fill = (sel: string) => p.locator(sel).first().evaluate((e) => getComputedStyle(e).fill);
     expect(await fill('.detail-ref .ref-remote path')).toBe(await fill('.row .ref-remote path'));
 
@@ -795,12 +811,12 @@ test('files sit above the details; splitters resize the pane and the files, and 
 test('the graph: each row draws its lines and node as inline SVG, colours follow lines, HEAD is a ring; paging and refresh keep it consistent', async ({ page: p }) => {
   await p.setViewportSize({ width: 1000, height: 300 });
   await p.goto(page);
-  const at = (i: number, hash: string, parents: string[], subject: string, refs: string[] = []): Commit =>
+  const at = (i: number, hash: string, parents: string[], subject: string, refs: Ref[] = []): Commit =>
     ({ ...commits[i]!, hash: hash.repeat(40), parents: parents.map((h) => h.repeat(40)), subject, refs });
   const history = [
-    at(0, 'm', ['b', 'f'], 'Merge feature', ['HEAD -> refs/heads/main']),
+    at(0, 'm', ['b', 'f'], 'Merge feature', [current('main')]),
     at(1, 'b', ['a'], 'On main'),
-    at(2, 'f', ['a'], 'On feature', ['refs/heads/feature']),
+    at(2, 'f', ['a'], 'On feature', [branch('feature')]),
     at(3, 'a', [], 'Root'),
   ];
   const [blue, orange] = ['#4c9be8', '#e8a33d']; // PALETTE[0], PALETTE[1]
@@ -830,7 +846,7 @@ test('the graph: each row draws its lines and node as inline SVG, colours follow
   expect(await p.locator('.row').first().evaluate((r) => r.firstElementChild!.getAttribute('class'))).toBe('graph');
 
   // A refresh with a new commit on top recomputes the graph: the old rows draw exactly as before.
-  const top = at(4, 'c', ['m'], 'New on main', ['HEAD -> refs/heads/main']);
+  const top = at(4, 'c', ['m'], 'New on main', [current('main')]);
   await toWebview(p, { type: 'commits', skip: 0, limit: 1000, commits: [top, { ...history[0]!, refs: [] }, ...history.slice(1)] });
   await expect(p.locator('.row')).toHaveCount(5);
   expect((await drawn()).slice(1)).toEqual([[['M6 0L6 11', blue], ...expected[0]!], ...expected.slice(1)]);
@@ -838,10 +854,10 @@ test('the graph: each row draws its lines and node as inline SVG, colours follow
 
   // A wider fixture for the screenshot: crossing lines and an octopus merge.
   const wide = [
-    at(0, '1', ['5', '2', '3'], 'Octopus merge', ['HEAD -> refs/heads/main']),
-    at(1, '4', ['2'], 'Tip of topic', ['refs/remotes/origin/topic']),
+    at(0, '1', ['5', '2', '3'], 'Octopus merge', [current('main')]),
+    at(1, '4', ['2'], 'Tip of topic', [remote('origin/topic')]),
     at(2, '2', ['6', '5'], 'Merge main into topic'),
-    at(3, '3', ['6'], 'Fix on hotfix', ['tag: refs/tags/v2']),
+    at(3, '3', ['6'], 'Fix on hotfix', [tag('v2')]),
     at(4, '5', ['6'], 'On main'),
     at(5, '6', [], 'Root'),
   ];
@@ -1083,7 +1099,7 @@ test('Edit Commit Message… (menu and F2) for one commit in HEAD; the dialog pr
   // Row 0: a child of HEAD (row 1). Row 3 merges row 4 and row 10. Row 12: a side commit HEAD doesn't reach.
   const history = commits.map((c, i) => ({
     ...c,
-    refs: i === 1 ? ['HEAD -> refs/heads/main'] : [],
+    refs: i === 1 ? [current('main')] : [],
     parents: i === 3 ? [commits[4]!.hash, commits[10]!.hash] : i === 11 ? [commits[13]!.hash] : i < 24 ? [commits[i + 1]!.hash] : [],
   }));
   await send({ type: 'commits', skip: 0, commits: history });
@@ -1227,7 +1243,7 @@ test('Reset Current Branch to Here… is enabled for one commit (any commit) and
   await p.goto(page);
   const send = (m: ToWebview) => toWebview(p, m);
   // HEAD on row 0; row 2 is not reachable from it (fixture commits have no parents): still enabled.
-  await send({ type: 'commits', skip: 0, commits: commits.map((c, i) => (i === 0 ? { ...c, refs: ['HEAD -> refs/heads/main'] } : c)) });
+  await send({ type: 'commits', skip: 0, commits: commits.map((c, i) => (i === 0 ? { ...c, refs: [current('main')] } : c)) });
   const posted = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted))
     .filter((m) => m.type === 'reset');
   const rows = p.locator('.row');
@@ -1268,7 +1284,7 @@ test('Undo Commit… is enabled only on a non-merge, non-root HEAD row and posts
   await p.goto(page);
   const send = (m: ToWebview) => toWebview(p, m);
   const chain = commits.map((c, i) => ({ ...c, parents: i < 24 ? [commits[i + 1]!.hash] : [] }));
-  const withHead = (i: number, extra: Partial<Commit> = {}) => chain.map((c, k) => (k === i ? { ...c, refs: ['HEAD -> refs/heads/main'], ...extra } : c));
+  const withHead = (i: number, extra: Partial<Commit> = {}) => chain.map((c, k) => (k === i ? { ...c, refs: [current('main')], ...extra } : c));
   const posted = async () => (await p.evaluate(() => (window as unknown as { posted: ToExtension[] }).posted))
     .filter((m) => m.type === 'undoCommit');
   const rows = p.locator('.row');
@@ -1304,7 +1320,7 @@ test('Undo Commit… is enabled only on a non-merge, non-root HEAD row and posts
   // A merge HEAD, and a root HEAD (detached), are disabled.
   await send({ type: 'commits', skip: 0, commits: withHead(0, { parents: [commits[1]!.hash, commits[5]!.hash] }) });
   expect(await undoOn(0)).toBe(false);
-  await send({ type: 'commits', skip: 0, commits: chain.map((c, k) => (k === 24 ? { ...c, refs: ['HEAD'] } : c)) });
+  await send({ type: 'commits', skip: 0, commits: chain.map((c, k) => (k === 24 ? { ...c, refs: [HEAD] } : c)) });
   expect(await undoOn(24)).toBe(false);
   expect(await posted()).toHaveLength(1);
 });
@@ -1592,6 +1608,7 @@ test.describe('text search', () => {
   test('runs 300 ms after typing stops, at once on Enter; Escape and the ✕ clear it', async ({ page: p }) => {
     await setup(p);
     await reply(p, 1, linear);
+    await p.clock.pauseAt(Date.now() + 60_000); // installed time flows with real time; a slow machine could cross the 300 ms
     const box = p.locator('input.search');
     await box.pressSequentially('Fix');
     await p.clock.runFor(299);
@@ -1688,7 +1705,7 @@ test.describe('text search', () => {
 
 test.describe('branch filter', () => {
   type Load = { type: string; skip: number; limit: number; seq: number; filter?: { text?: string; branches?: string[] } };
-  const refs = ['HEAD', 'refs/heads/feature', 'refs/heads/main', 'refs/remotes/origin/main', 'refs/remotes/origin/release'];
+  const refs = [HEAD, branch('feature'), branch('main'), remote('origin/main'), remote('origin/release')];
   const setup = async (p: import('@playwright/test').Page, state?: unknown) => {
     await p.addInitScript((s) => {
       // Fake VS Code: records posts; the webview state survives the reload like VS Code's does.
@@ -1785,12 +1802,12 @@ test.describe('branch filter', () => {
     await expect(p.locator('.row')).toHaveCount(25);
     await expect(p.locator('.message')).toHaveCount(0); // no error state
     // Saved: a reload starts with just main.
-    await p.reload();
+    await reloadKeepingState(p);
     expect((await loads(p))[0]!.filter).toEqual({ branches: ['refs/heads/main'] });
 
     // All saved branches gone: the filter is off.
     await reply(p, 1);
-    await send(p, { type: 'refs', refs: ['HEAD'] });
+    await send(p, { type: 'refs', refs: [HEAD] });
     await expect(p.locator('.branch-filter .dropdown-button')).toHaveText('Branch');
     expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2 });
   });
@@ -1823,7 +1840,7 @@ test.describe('user filter', () => {
     await p.setViewportSize({ width: 1000, height: 500 });
     await setup(p);
     await reply(p, 1);
-    await send(p, { type: 'refs', refs: ['HEAD', 'refs/heads/main'] });
+    await send(p, { type: 'refs', refs: [HEAD, branch('main')] });
     await send(p, { type: 'authors', ...authors });
     const button = p.locator('.user-filter .dropdown-button');
     const clear = p.locator('.user-filter .dropdown-clear');
@@ -1873,7 +1890,7 @@ test.describe('user filter', () => {
   test('combines with the branch and text filters in one filter', async ({ page: p }) => {
     await setup(p);
     await reply(p, 1);
-    await send(p, { type: 'refs', refs: ['HEAD', 'refs/heads/main'] });
+    await send(p, { type: 'refs', refs: [HEAD, branch('main')] });
     await send(p, { type: 'authors', ...authors });
     await p.locator('.branch-filter .dropdown-button').click();
     await p.locator('.branch-filter .popover-item input').nth(1).check();
@@ -1894,7 +1911,7 @@ test.describe('user filter', () => {
     await send(p, { type: 'authors', ...authors });
     await expect(p.locator('.user-filter .dropdown-button')).toHaveText('User: Ann');
     expect((await loads(p)).at(-1)).toEqual({ type: 'loadCommits', skip: 0, limit: 1000, seq: 2, filter: { authors: ['Ann'] } });
-    await p.reload();
+    await reloadKeepingState(p);
     expect((await loads(p))[0]!.filter).toEqual({ authors: ['Ann'] });
 
     // me is kept even with no commits of mine yet; others gone turn the filter off.
@@ -2115,7 +2132,7 @@ test.describe('one-step filter repaint', () => {
     expect(await replyThenView(p, 6, linear)).toEqual(full);
 
     // Branch: the graph stays, the rows change with the reply.
-    await send(p, { type: 'refs', refs: ['HEAD', 'refs/heads/main'] });
+    await send(p, { type: 'refs', refs: [HEAD, branch('main')] });
     await p.locator('.branch-filter .dropdown-button').click();
     await p.locator('.branch-filter .popover-item').filter({ hasText: /^main$/ }).locator('input').check();
     expect((await lastLoad(p)).filter).toEqual({ branches: ['refs/heads/main'] });

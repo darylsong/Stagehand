@@ -62,7 +62,8 @@ it('listRefs gives HEAD, then local branches, then remote-tracking branches, wit
   await repo.git('update-ref', 'refs/remotes/origin/dev', a);
   await repo.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
   await repo.git('tag', 'v1', a);
-  expect(await listRefs(repo.dir)).toEqual([
-    'HEAD', 'refs/heads/feature', 'refs/heads/main', 'refs/heads/other', 'refs/remotes/origin/dev', 'refs/remotes/origin/main',
+  expect((await listRefs(repo.dir)).map((r) => [r.kind, r.name, r.full])).toEqual([
+    ['head', 'HEAD', 'HEAD'], ['branch', 'feature', 'refs/heads/feature'], ['branch', 'main', 'refs/heads/main'], ['branch', 'other', 'refs/heads/other'],
+    ['remote', 'origin/dev', 'refs/remotes/origin/dev'], ['remote', 'origin/main', 'refs/remotes/origin/main'],
   ]);
 });

@@ -1,4 +1,4 @@
-import type { ChangedFile, Commit, CommitDetails, LogFilter, SequencerState } from '../core/git';
+import type { ChangedFile, Commit, CommitDetails, LogFilter, Ref, SequencerState } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 import { fileTree, type TreeNode } from '../core/fileTree';
 import { graph, type GraphRow, type Lanes } from '../core/graph';
@@ -35,21 +35,11 @@ function cell(cls: string, text: string): HTMLElement {
   return el;
 }
 
-type RefKind = 'head' | 'local' | 'remote' | 'tag';
-
-/** git's full-name decorations → kinds + short names. `HEAD -> refs/heads/x` gives HEAD and x; remotes' `HEAD` pointers are dropped. */
-export function parseRefs(refs: string[]): { kind: RefKind; name: string }[] {
-  return refs.flatMap((r): { kind: RefKind; name: string }[] => {
-    if (r === 'HEAD') return [{ kind: 'head', name: 'HEAD' }];
-    if (r.startsWith('HEAD -> ')) return [{ kind: 'head', name: 'HEAD' }, ...parseRefs([r.slice('HEAD -> '.length)])];
-    if (r.startsWith('tag: ')) return [{ kind: 'tag', name: r.slice('tag: '.length).replace(/^refs\/tags\//, '') }];
-    if (r.startsWith('refs/remotes/')) return r.endsWith('/HEAD') ? [] : [{ kind: 'remote', name: r.slice('refs/remotes/'.length) }];
-    return [{ kind: 'local', name: r.replace(/^refs\/heads\//, '') }];
-  });
-}
+/** The labels to draw: the current branch is preceded by a HEAD marker. */
+const withHead = (refs: Ref[]) => refs.flatMap((r) => (r.current ? [{ kind: 'head' as const, name: 'HEAD' }, r] : [r]));
 
 const SVG = 'http://www.w3.org/2000/svg';
-function refIcon(kind: RefKind): Element {
+function refIcon(kind: Ref['kind']): Element {
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('class', `ref ref-${kind}`);
   svg.setAttribute('viewBox', '0 0 12 12');
@@ -61,8 +51,8 @@ function refIcon(kind: RefKind): Element {
 }
 
 /** Labels: one icon per ref, then the first non-HEAD name (truncated from the left); every name in the tooltip. */
-function labels(refs: string[]): HTMLElement {
-  const parsed = parseRefs(refs);
+function labels(refs: Ref[]): HTMLElement {
+  const parsed = withHead(refs);
   const el = cell('refs', '');
   if (!parsed.length) return el;
   el.title = parsed.map((r) => r.name).join(', ');
@@ -125,15 +115,15 @@ let renamed: { from: string; to: string } | undefined; // an edited commit's new
 let seeking: string | undefined; // Go to Parent Commit: the parent hash pages are loading for
 let listFiltered = false; // the shown list answers a filtered request (its empty state says so)
 let seq = 0; // the latest loadCommits request; replies to older ones are dropped
-let refs: string[] = []; // the Branch dropdown's choices, from the last refs reply
+let refs: Ref[] = []; // the Branch dropdown's choices, from the last refs reply
 let authors: { me?: string; authors: string[] } = { authors: [] }; // the User dropdown's choices, from the last authors reply
 
-const isHead = (c: Commit) => c.refs.some((r) => r === 'HEAD' || r.startsWith('HEAD -> '));
+const atHead = (c: Commit) => c.refs.some((r) => r.kind === 'head' || r.current);
 
 /** One commit selected, and it is HEAD or reachable from it through the loaded commits' parents. */
 function canEdit(): boolean {
   const target = selectedHash();
-  const head = commits.find(isHead);
+  const head = commits.find(atHead);
   if (!target || !head) return false;
   // ponytail: walks the loaded commits on each call (menu open / F2); cache per page if that gets slow.
   const byHash = new Map(commits.map((c) => [c.hash, c]));
@@ -282,9 +272,6 @@ function searchBox(): HTMLInputElement {
   return box;
 }
 
-/** A ref's name as shown: `HEAD`, `main`, `origin/main`. */
-const shortRef = (ref: string) => ref.replace(/^refs\/(heads|remotes)\//, '');
-
 /** Sets one filter field (an empty list clears it), saves and reloads. */
 function setFilter(key: 'branches' | 'authors', values: string[]): void {
   layout.filter = { ...layout.filter, [key]: values.length ? values : undefined };
@@ -353,8 +340,8 @@ function branchDropdown(): HTMLElement {
   const ticked = () => layout.filter?.branches ?? [];
   return dropdown('branch-filter', () => {
     const b = ticked();
-    return b.length === 0 ? 'Branch' : b.length === 1 ? `Branch: ${shortRef(b[0]!)}` : `Branch: ${b.length} selected`;
-  }, () => refs.map((r) => ({ value: r, text: shortRef(r) })), ticked, (values) => setFilter('branches', values));
+    return b.length === 0 ? 'Branch' : b.length === 1 ? `Branch: ${refs.find((r) => r.full === b[0])?.name ?? b[0]}` : `Branch: ${b.length} selected`;
+  }, () => refs.map((r) => ({ value: r.full, text: r.name })), ticked, (values) => setFilter('branches', values));
 }
 
 function userDropdown(): HTMLElement {
@@ -404,7 +391,7 @@ function renderRows(list: HTMLElement): void {
   for (let i = first; i < last; i++) {
     const c = commits[i]!;
     const row = document.createElement('div');
-    const head = isHead(c);
+    const head = atHead(c);
     row.className = `row${selected.has(i) ? ' selected' : ''}${head ? ' head' : ''}${c.parents.length > 1 ? ' merge' : ''}`;
     row.dataset.index = String(i);
     row.style.top = `${i * ROW_HEIGHT}px`;
@@ -513,7 +500,7 @@ function showMenu(list: HTMLElement, x: number, y: number): void {
   menu.append(item('Reset Current Branch to Here…', { type: 'reset', hash: picked[0]!.hash }, picked.length !== 1),
     item(picked.length === 1 ? 'Revert Commit' : `Revert ${picked.length} Commits`,
     { type: 'revert', hashes }, hasMerge),
-    item('Undo Commit…', { type: 'undoCommit', hash: picked[0]!.hash }, !(picked.length === 1 && isHead(picked[0]!) && picked[0]!.parents.length === 1)), separator(),
+    item('Undo Commit…', { type: 'undoCommit', hash: picked[0]!.hash }, !(picked.length === 1 && atHead(picked[0]!) && picked[0]!.parents.length === 1)), separator(),
     item('Edit Commit Message…', editMessage, !canEdit()), separator(),
     item('New Branch…', { type: 'newBranch', hash: picked[0]!.hash }, picked.length !== 1),
     item('New Tag…', { type: 'newTag', hash: picked[0]!.hash }, picked.length !== 1), separator(),
@@ -626,7 +613,7 @@ function renderDetails(pane: HTMLElement, d: CommitDetails): void {
   const when = `${date.toLocaleDateString()} at ${date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
   // Labels: the same icons as the row, each with its full name (the pane has room for all of them).
   const refs = cell('detail-refs', '');
-  refs.append(...parseRefs(commits[[...selected][0]!]?.refs ?? []).map((r) => {
+  refs.append(...withHead(commits[[...selected][0]!]?.refs ?? []).map((r) => {
     const label = cell('detail-ref', '');
     label.append(refIcon(r.kind), cell('ref-name', r.name));
     return label;
@@ -705,7 +692,7 @@ export function render(root: HTMLElement, msg: ToWebview): void {
     refs = msg.refs;
     // A saved branch that no longer exists is dropped silently.
     const branches = layout.filter?.branches;
-    const kept = branches?.filter((b) => refs.includes(b));
+    const kept = branches?.filter((b) => refs.some((r) => r.full === b));
     if (branches && kept!.length < branches.length) setFilter('branches', kept!);
     else updateDropdowns();
     return;

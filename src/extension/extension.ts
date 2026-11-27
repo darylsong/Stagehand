@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, errText, type ChangedFile, type Combined, type Commit, type CommitDetails, type ErrorKind, type LogFilter, type SequencerState,
+  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, errText, type ChangedFile, type Combined, type Commit, type CommitDetails, type ErrorKind, type LogFilter, type Ref, type SequencerState,
 } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 
@@ -159,7 +159,7 @@ export async function handleMessage(
       post({ type: 'commits', skip, limit, seq: msg.seq, commits, ...(stopped ? { stopped } : {}) });
       // A first page also refreshes the Branch dropdown's refs (and drops saved branches that are gone).
       if (skip === 0) {
-        post({ type: 'refs', refs: (await run('stagehand.history.refs') ?? []) as string[] });
+        post({ type: 'refs', refs: (await run('stagehand.history.refs') ?? []) as Ref[] });
         // likewise for User
         post({ type: 'authors', ...((await run('stagehand.history.authors') ?? { authors: [] }) as { me?: string; authors: string[] }) });
       }

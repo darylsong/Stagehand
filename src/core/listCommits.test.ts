@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GitError, listCommits } from './git';
+import { GitError, listCommits, type Ref } from './git';
 import { createTestRepo, type TestRepo } from './testRepo';
 
 let repo: TestRepo;
+const branch = (name: string): Ref => ({ kind: 'branch', name, full: `refs/heads/${name}` });
+const remote = (name: string): Ref => ({ kind: 'remote', name, full: `refs/remotes/${name}` });
+const tag = (name: string): Ref => ({ kind: 'tag', name, full: `refs/tags/${name}` });
 afterEach(() => repo?.dispose());
 
 it('lists commits from HEAD and other local branches in topo order, with parents and refs', async () => {
@@ -27,8 +30,8 @@ it('lists commits from HEAD and other local branches in topo order, with parents
   expect(byHash[m]?.parents).toEqual([c, b]);
   expect(byHash[a]?.parents).toEqual([]);
   expect(byHash[b]).toMatchObject({ subject: 'B | with a pipe', authorName: 'Alice', authorEmail: 'test@example.com', parents: [a] });
-  expect(byHash[b]?.refs).toEqual(['refs/heads/feature']);
-  expect(byHash[m]?.refs).toEqual(['HEAD -> refs/heads/main']);
+  expect(byHash[b]?.refs).toEqual([branch('feature')]);
+  expect(byHash[m]?.refs).toEqual([{ ...branch('main'), current: true }]);
   expect(byHash[a]?.authorDate).toMatch(/^2024-01-01T00:00:00/);
 
   expect((await listCommits(repo.dir, { skip: 1, limit: 2 })).map((x) => x.hash)).toEqual([m, b]);
@@ -46,13 +49,13 @@ it('gives branch, tag and detached-HEAD refs on the right commits', async () => 
   await repo.git('checkout', '-q', '--detach', a);
 
   const refs = Object.fromEntries((await listCommits(repo.dir)).map((x) => [x.hash, x.refs]));
-  expect(refs[a]).toEqual(['HEAD', 'tag: refs/tags/v1']); // bare `HEAD` = detached
-  expect(refs[b]).toEqual(['refs/heads/main']);
-  expect(refs[c]).toEqual(['refs/heads/feature']);
+  expect(refs[a]).toEqual([{ kind: 'head', name: 'HEAD', full: 'HEAD' }, tag('v1')]); // detached
+  expect(refs[b]).toEqual([branch('main')]);
+  expect(refs[c]).toEqual([branch('feature')]);
 
   await repo.git('checkout', '-q', 'feature');
   await repo.git('update-ref', 'refs/remotes/origin/feature', c);
-  expect((await listCommits(repo.dir))[0]).toMatchObject({ hash: c, refs: ['HEAD -> refs/heads/feature', 'refs/remotes/origin/feature'] });
+  expect((await listCommits(repo.dir))[0]).toMatchObject({ hash: c, refs: [{ ...branch('feature'), current: true }, remote('origin/feature')] });
 });
 
 it('includes commits reachable only from a remote-tracking branch or a tag', async () => {
@@ -68,8 +71,8 @@ it('includes commits reachable only from a remote-tracking branch or a tag', asy
 
   const commits = await listCommits(repo.dir);
   expect(new Set(commits.map((x) => x.hash))).toEqual(new Set([a, r, t]));
-  expect(commits.find((x) => x.hash === r)?.refs).toEqual(['refs/remotes/origin/gone']);
-  expect(commits.find((x) => x.hash === t)?.refs).toEqual(['tag: refs/tags/only-tag']);
+  expect(commits.find((x) => x.hash === r)?.refs).toEqual([remote('origin/gone')]);
+  expect(commits.find((x) => x.hash === t)?.refs).toEqual([tag('only-tag')]);
 });
 
 describe('error kinds', () => {

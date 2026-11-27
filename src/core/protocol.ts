@@ -1,5 +1,5 @@
 // The messages between the extension and the webview. Types only.
-import type { ChangedFile, Commit, CommitDetails, ErrorKind, LogFilter, SequencerState } from './git';
+import type { ChangedFile, Commit, CommitDetails, ErrorKind, LogFilter, Ref, SequencerState } from './git';
 
 /** Extension → webview. */
 export type ToWebview =
@@ -11,7 +11,7 @@ export type ToWebview =
   | { type: 'details'; hash: string; error: string } // the lookup failed: shown in the pane
   | { type: 'branches'; hash: string; branches: string[]; error?: string }
   | { type: 'changedFiles'; hash: string | string[]; files: ChangedFile[]; gap?: number; error?: string }
-  | { type: 'refs'; refs: string[] } // full ref names: HEAD, local, then remote branches
+  | { type: 'refs'; refs: Ref[] } // the Branch dropdown: HEAD, local, then remote branches
   | { type: 'authors'; me?: string; authors: string[] } // git config user.name, and every author name, sorted
   | { type: 'error'; kind: ErrorKind; message: string }; // whole view: only a failed history load
 
