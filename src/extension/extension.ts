@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
-  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, type ChangedFile, type ErrorKind, type LogFilter,
+  branchesContaining, changedFiles, checkout as gitCheckout, checkoutTarget, smartCheckout, STASH_KEPT, type CheckoutRefused, combinedChanges, commitDetails, currentBranch, fileAtRevision, firstParent, gitError, listAuthors, listCommits, listRefs, localChanges, cherryPick, editMessage, headCommit, isPushed, newBranch, newTag, refNameError, type RefKind, reset, type ResetMode, revert, undoCommit as gitUndoCommit, sequencerAbort, sequencerContinue, sequencerState, errText, type ChangedFile, type Combined, type Commit, type CommitDetails, type ErrorKind, type LogFilter, type SequencerState,
 } from '../core/git';
+import type { ToExtension, ToWebview } from '../core/protocol';
 
 /** The first workspace folder's path; throws the 'no-folder' GitError when there is none. */
 export function repoDir(folders = vscode.workspace.workspaceFolders): string {
@@ -15,10 +16,6 @@ export function repoDir(folders = vscode.workspace.workspaceFolders): string {
 /** Runs a command; defaults to VS Code's. Injectable so tests can make it fail. */
 type Run = (command: string, ...args: unknown[]) => Thenable<unknown>;
 const runCommand: Run = (command, ...args) => vscode.commands.executeCommand(command, ...args);
-
-type WebviewMessage = {
-  type: string; skip?: number; limit?: number; filter?: LogFilter; seq?: number; hash?: string | string[]; text?: string; message?: string; file?: ChangedFile; preview?: boolean;
-};
 
 /** `stagehand:/<path>?<rev>`; an empty rev means the file doesn't exist on that side. */
 const revUri = (rev: string | undefined, path: string) => vscode.Uri.from({ scheme: 'stagehand', path: `/${path}`, query: rev ?? '' });
@@ -97,7 +94,7 @@ export async function checkout(hash: string, ui: CheckoutUi = checkoutUi, { stas
     if ((await smartCheckout(dir, to)) === 'kept in stash') ui.warn(STASH_KEPT);
     return true;
   } catch (err) {
-    ui.error((err as Error).message);
+    ui.error(errText(err));
     return false;
   }
 }
@@ -146,52 +143,67 @@ export async function askResetMode(show: typeof vscode.window.showQuickPick = vs
 
 /** Handles one message from the webview; `post` sends the reply. */
 export async function handleMessage(
-  msg: WebviewMessage,
-  post: (reply: unknown) => unknown,
+  msg: ToExtension,
+  post: (reply: ToWebview) => unknown,
   run: Run = runCommand,
 ): Promise<void> {
+  // An operation's refusal changed nothing (or the ref watcher shows what it did change): show the reason above the list.
+  const refuse = (err: unknown) => post({ type: 'refusal', message: errText(err) });
   try {
     if (msg.type === 'loadCommits') {
-      const skip = msg.skip ?? 0;
-      const limit = msg.limit ?? 1000;
-      const commits = (await run('stagehand.history.loadCommits', { skip, limit, filter: msg.filter })) ?? [];
+      const { skip, limit } = msg;
+      const commits = (await run('stagehand.history.loadCommits', { skip, limit, filter: msg.filter }) ?? []) as Commit[];
       // A first page (load or refresh) also carries a stopped revert/cherry-pick ({op, at}), for the banner.
-      const stopped = skip === 0 ? await run('stagehand.history.sequencerState') : undefined;
+      const stopped = skip === 0 ? await run('stagehand.history.sequencerState') as SequencerState | undefined : undefined;
       // seq: echoed so the webview can drop replies to requests it has since replaced.
       post({ type: 'commits', skip, limit, seq: msg.seq, commits, ...(stopped ? { stopped } : {}) });
       // A first page also refreshes the Branch dropdown's refs (and drops saved branches that are gone).
       if (skip === 0) {
-        post({ type: 'refs', refs: await run('stagehand.history.refs') ?? [] });
-        post({ type: 'authors', ...(await run('stagehand.history.authors') as object ?? { authors: [] }) }); // likewise for User
+        post({ type: 'refs', refs: (await run('stagehand.history.refs') ?? []) as string[] });
+        // likewise for User
+        post({ type: 'authors', ...((await run('stagehand.history.authors') ?? { authors: [] }) as { me?: string; authors: string[] }) });
       }
     } else if (msg.type === 'commitDetails') {
-      post({ type: 'details', details: await run('stagehand.history.commitDetails', msg.hash) });
+      // Failures stay in the details pane.
+      try {
+        post({ type: 'details', details: await run('stagehand.history.commitDetails', msg.hash) as CommitDetails });
+      } catch (err) {
+        post({ type: 'details', hash: msg.hash, error: errText(err) });
+      }
     } else if (msg.type === 'branchesContaining') {
-      post({ type: 'branches', hash: msg.hash, branches: await run('stagehand.history.branchesContaining', msg.hash) });
+      try {
+        post({ type: 'branches', hash: msg.hash, branches: await run('stagehand.history.branchesContaining', msg.hash) as string[] });
+      } catch (err) {
+        post({ type: 'branches', hash: msg.hash, branches: [], error: errText(err) });
+      }
     } else if (msg.type === 'changedFiles') {
       // A hash list returns combinedChanges' { files, gap, error? }; a single hash returns the files.
-      const result = await run('stagehand.history.changedFiles', msg.hash);
-      post({ type: 'changedFiles', hash: msg.hash, ...(Array.isArray(result) ? { files: result } : (result as object)) });
+      const hash = 'hashes' in msg ? msg.hashes : msg.hash;
+      try {
+        const result = await run('stagehand.history.changedFiles', hash);
+        post({ type: 'changedFiles', hash, ...(Array.isArray(result) ? { files: result as ChangedFile[] } : (result as Combined)) });
+      } catch (err) {
+        post({ type: 'changedFiles', hash, files: [], error: errText(err) });
+      }
     } else if (msg.type === 'openDiff') {
       await run('stagehand.history.openDiff', msg.hash, msg.file, msg.preview);
     } else if (msg.type === 'checkout') {
       // The webview reloads (with its filter) so the HEAD marker moves.
       if (await run('stagehand.history.checkout', msg.hash)) post({ type: 'refresh' });
-    } else if (['revert', 'cherryPick', 'sequencerContinue', 'sequencerAbort'].includes(msg.type)) {
+    } else if (msg.type === 'revert' || msg.type === 'cherryPick' || msg.type === 'sequencerContinue' || msg.type === 'sequencerAbort') {
       try {
-        await run(`stagehand.${msg.type}`, ...(msg.hash ? [msg.hash] : []));
+        await run(`stagehand.${msg.type}`, ...('hashes' in msg ? [msg.hashes] : []));
       } catch (err) {
-        // A refusal changed nothing: show the reason, no reload.
-        post({ type: 'sequencerError', message: (err as Error).message ?? String(err) });
+        refuse(err);
         return;
       }
       post({ type: 'refresh' }); // the webview reloads (keeping its selection); the reply carries the banner state
     } else if (msg.type === 'editMessage') {
-      let newHash: unknown;
+      let newHash: string | undefined;
       try {
-        newHash = await run('stagehand.editMessage', msg.hash, msg.message);
+        newHash = await run('stagehand.editMessage', msg.hash, msg.message) as string | undefined;
       } catch (err) {
-        post({ type: 'sequencerError', message: (err as Error).message ?? String(err) }); // shown above the list
+        refuse(err);
         return;
       }
       if (newHash) post({ type: 'edited', hash: msg.hash, newHash }); // the webview reloads, selecting newHash
@@ -202,7 +214,7 @@ export async function handleMessage(
         await run(`stagehand.${msg.type}`, msg.hash, name);
       } catch (err) {
         // A failed switch keeps the new branch; the ref watcher's refresh shows it and keeps this notice.
-        post({ type: 'sequencerError', message: (err as Error).message ?? String(err) });
+        refuse(err);
         return;
       }
       post({ type: 'refresh' });
@@ -212,7 +224,7 @@ export async function handleMessage(
       try {
         await run('stagehand.reset', msg.hash, mode);
       } catch (err) {
-        post({ type: 'sequencerError', message: (err as Error).message ?? String(err) }); // e.g. --keep refused: git's reason
+        refuse(err); // e.g. --keep refused: git's reason
         return;
       }
       post({ type: 'refresh' }); // keeps the selection; the commit is HEAD now, so it's still there
@@ -220,21 +232,26 @@ export async function handleMessage(
       try {
         if (!(await run('stagehand.undoCommit', msg.hash))) return; // cancelled at the force-push warning
       } catch (err) {
-        post({ type: 'sequencerError', message: (err as Error).message ?? String(err) });
+        refuse(err);
         return;
       }
       post({ type: 'refresh' });
     } else if (msg.type === 'compareWithLocal') {
       await run('stagehand.compareWithLocal', msg.hash);
     } else if (msg.type === 'copyRevision') {
-      await run('stagehand.copyRevision', msg.hash);
+      await run('stagehand.copyRevision', msg.hashes);
     } else if (msg.type === 'copy') {
-      await vscode.env.clipboard.writeText(String(msg.text ?? ''));
+      await vscode.env.clipboard.writeText(msg.text);
     }
   } catch (err) {
-    // GitError carries its kind; anything else is a plain git failure shown as its text.
-    const kind: ErrorKind = (err as { kind?: ErrorKind }).kind ?? 'git';
-    post({ type: 'error', kind, message: (err as Error).message ?? String(err) });
+    if (msg.type === 'loadCommits') {
+      // The whole view: GitError carries its kind; anything else is a plain git failure shown as its text.
+      const kind: ErrorKind = (err as { kind?: ErrorKind }).kind ?? 'git';
+      post({ type: 'error', kind, message: errText(err) });
+    } else {
+      // An action that happens in VS Code (diff, compare, copy, checkout's lookup): a notification; the view stays.
+      void vscode.window.showErrorMessage(`Stagehand: ${errText(err)}`);
+    }
   }
 }
 
@@ -276,11 +293,11 @@ export function historyView(webviewDir: vscode.Uri): vscode.WebviewViewProvider 
       webview.options = { enableScripts: true, localResourceRoots: [webviewDir] };
       const script = webview.asWebviewUri(vscode.Uri.joinPath(webviewDir, 'main.js'));
       webview.html = webviewHtml(webviewDir.fsPath, script.toString(), webview.cspSource);
-      webview.onDidReceiveMessage((msg) => handleMessage(msg, (reply) => webview.postMessage(reply)));
+      webview.onDidReceiveMessage((msg: ToExtension) => handleMessage(msg, (reply) => webview.postMessage(reply)));
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (folder) {
         // external: the webview keeps its notice (e.g. a failed switch after New Branch created the branch).
-        const watcher = watchRepo(folder.uri.fsPath, () => webview.postMessage({ type: 'refresh', external: true }));
+        const watcher = watchRepo(folder.uri.fsPath, () => webview.postMessage({ type: 'refresh', external: true } satisfies ToWebview));
         view.onDidDispose(() => watcher.dispose());
       }
     },

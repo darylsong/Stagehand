@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ChangedFile, Commit, CommitDetails } from '../core/git';
 import { CHERRY_PICK_DIRTY, gitError, REVERT_DIRTY, STASH_KEPT } from '../core/git';
+import type { ToExtension, ToWebview } from '../core/protocol';
 import { askRefName, askResetMode, checkout, editCommitMessage, handleMessage, historyView, repoDir, undoCommit, watchRepo, webviewHtml } from '../extension/extension';
 
 // Workspace repo (.vscode-test.mjs): "init" adds file.txt ("old"), "modify" changes it to "new".
@@ -119,9 +120,23 @@ suite('stagehand.history', () => {
 });
 
 suite('webview message handling', () => {
+  test('the protocol rejects a misspelled type or a missing field when type-checked', () => {
+    const bad: unknown[] = [
+      // @ts-expect-error misspelled type
+      { type: 'comitDetails', hash: 'abc' } satisfies ToExtension,
+      // @ts-expect-error revert needs hashes
+      { type: 'revert' } satisfies ToExtension,
+      // @ts-expect-error misspelled type
+      { type: 'refusl', message: 'x' } satisfies ToWebview,
+      // @ts-expect-error a refusal needs its message
+      { type: 'refusal' } satisfies ToWebview,
+    ];
+    assert.strictEqual(bad.length, 4);
+  });
+
   test('loadCommits replies with the workspace repo commits', async () => {
-    const replies: unknown[] = [];
-    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r));
+    const replies: ToWebview[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
     assert.strictEqual(replies.length, 3);
     assert.deepStrictEqual(replies[1], { type: 'refs', refs: ['HEAD', 'refs/heads/integration-branch'] }); // a first page also sends the refs
     assert.deepStrictEqual((replies[2] as { type: string; authors: string[] }).authors, ['t']); // and the authors
@@ -143,8 +158,8 @@ suite('webview message handling', () => {
     git('update-ref', 'refs/remotes/origin/integration-remote', remoteOnly);
     git('tag', 'integration-tag-only', tagOnly);
     try {
-      const replies: unknown[] = [];
-      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r));
+      const replies: ToWebview[] = [];
+      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
       const { commits } = replies[0] as { commits: Commit[] };
       const refsOf = (hash: string) => commits.find((c) => c.hash === hash)?.refs;
       assert.deepStrictEqual(refsOf(remoteOnly), ['refs/remotes/origin/integration-remote']);
@@ -157,8 +172,8 @@ suite('webview message handling', () => {
   });
 
   test('loadCommits with skip/limit replies with that page of the real log', async () => {
-    const replies: unknown[] = [];
-    await handleMessage({ type: 'loadCommits', skip: 1, limit: 1 }, (r) => replies.push(r));
+    const replies: ToWebview[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 1, limit: 1, seq: 1 }, (r) => replies.push(r));
     const reply = replies[0] as { type: string; skip: number; commits: Commit[] };
     assert.strictEqual(reply.skip, 1);
     assert.deepStrictEqual(reply.commits.map((c) => c.subject), ['init']);
@@ -179,8 +194,8 @@ suite('webview message handling', () => {
   });
 
   test('a failure replies with an error message', async () => {
-    const replies: unknown[] = [];
-    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r), async () => {
+    const replies: ToWebview[] = [];
+    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r), async () => {
       throw new Error('boom');
     });
     assert.deepStrictEqual(replies, [{ type: 'error', kind: 'git', message: 'boom' }]);
@@ -188,7 +203,7 @@ suite('webview message handling', () => {
 
   test('in the integration repo, loadCommits through the real command reports no error', async () => {
     const replies: { type: string }[] = [];
-    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000 }, (r) => replies.push(r as { type: string }));
+    await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r));
     assert.deepStrictEqual(replies.map((r) => r.type), ['commits', 'refs', 'authors']);
   });
 
@@ -207,7 +222,7 @@ suite('webview message handling', () => {
       }
       // Through the webview's message: the filter reaches the command.
       const replies: { type: string; commits?: Commit[] }[] = [];
-      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, filter: { branches: ['refs/heads/integration-side'] } }, (r) => replies.push(r as { type: string }));
+      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { branches: ['refs/heads/integration-side'] } }, (r) => replies.push(r));
       assert.deepStrictEqual(replies[0]!.commits!.map((c) => c.hash), git('rev-list', '--topo-order', 'integration-side').split('\n'));
     } finally {
       git('update-ref', '-d', 'refs/heads/integration-side');
@@ -229,7 +244,7 @@ suite('webview message handling', () => {
       }
       // Through the webview's message: the filter reaches the command.
       const replies: { type: string; commits?: Commit[] }[] = [];
-      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, filter: { authors: ['J. (Jay) Doe'] } }, (r) => replies.push(r as { type: string }));
+      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1, filter: { authors: ['J. (Jay) Doe'] } }, (r) => replies.push(r));
       assert.deepStrictEqual(replies[0]!.commits!.map((c) => c.hash), [jay]);
     } finally {
       git('update-ref', '-d', 'refs/heads/integration-jay');
@@ -258,8 +273,8 @@ suite('webview message handling', () => {
       throw gitError('not-repo');
     });
     try {
-      const replies: unknown[] = [];
-      await handleMessage({ type: 'loadCommits' }, (r) => replies.push(r), (_c, ...args) =>
+      const replies: ToWebview[] = [];
+      await handleMessage({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 }, (r) => replies.push(r), (_c, ...args) =>
         vscode.commands.executeCommand('stagehand.test.throwNotRepo', ...args));
       assert.deepStrictEqual(replies, [{ type: 'error', kind: 'not-repo', message: 'Not a git repository' }]);
     } finally {
@@ -273,7 +288,7 @@ suite('webview message handling', () => {
 
   test('commitDetails replies with the details from the command', async () => {
     const init = await commitNamed('init');
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     await handleMessage({ type: 'commitDetails', hash: init!.hash }, (r) => replies.push(r));
     assert.strictEqual(replies.length, 1);
     const reply = replies[0] as { type: string; details: CommitDetails };
@@ -284,13 +299,13 @@ suite('webview message handling', () => {
 
   test('branchesContaining replies with the hash and the branches from the command', async () => {
     const init = await commitNamed('init');
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     await handleMessage({ type: 'branchesContaining', hash: init!.hash }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'branches', hash: init!.hash, branches: ['integration-branch'] }]);
   });
 
   test('changedFiles replies with the hash and the files from the command', async () => {
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     const calls: unknown[][] = [];
     const files = [{ status: 'A', path: 'a.txt', binary: false }];
     await handleMessage({ type: 'changedFiles', hash: 'abc123' }, (r) => replies.push(r), async (...args) => {
@@ -303,23 +318,23 @@ suite('webview message handling', () => {
 
   test('changedFiles through the real command replies with the files of init', async () => {
     const init = await commitNamed('init');
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     await handleMessage({ type: 'changedFiles', hash: init!.hash }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'changedFiles', hash: init!.hash, files: [{ status: 'A', path: 'file.txt', binary: false }] }]);
   });
 
   test('changedFiles with a list of hashes through the real command replies with the combined list', async () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     const hashes = [modify.hash, init.hash];
-    await handleMessage({ type: 'changedFiles', hash: hashes }, (r) => replies.push(r));
+    await handleMessage({ type: 'changedFiles', hashes }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'changedFiles', hash: hashes, files: [{ status: 'A', path: 'file.txt', binary: false, target: modify.hash }], gap: 0 }]);
   });
 
   test('changedFiles with a list of hashes passes the gap and the different-branches error through to the webview', async () => {
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     const results = [{ files: [], gap: 3 }, { files: [], gap: 0, error: "Selected commits are on different branches; can't combine" }];
-    for (const result of results) await handleMessage({ type: 'changedFiles', hash: ['a1', 'b2'] }, (r) => replies.push(r), async () => result);
+    for (const result of results) await handleMessage({ type: 'changedFiles', hashes: ['a1', 'b2'] }, (r) => replies.push(r), async () => result);
     assert.deepStrictEqual(replies, results.map((r) => ({ type: 'changedFiles', hash: ['a1', 'b2'], ...r })));
   });
 
@@ -338,6 +353,46 @@ suite('webview message handling', () => {
     const file = { status: 'M', path: 'file.txt', binary: false };
     await handleMessage({ type: 'openDiff', hash: modify.hash, file, preview: true }, () => assert.fail('no reply'));
     assert.ok(vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputTextDiff);
+  });
+
+  test('a failed openDiff, compareWithLocal, copyRevision or checkout lookup shows a VS Code error and posts nothing', async () => {
+    const original = vscode.window.showErrorMessage;
+    const shown: unknown[] = [];
+    (vscode.window as { showErrorMessage: unknown }).showErrorMessage = (text: unknown) => {
+      shown.push(text);
+      return Promise.resolve(undefined);
+    };
+    try {
+      const missing = 'f'.repeat(40); // well-formed, but no such commit
+      const fail = () => assert.fail('posts nothing');
+      await handleMessage({ type: 'openDiff', hash: missing, file: { status: 'M', path: 'file.txt', binary: false }, preview: true }, fail);
+      await handleMessage({ type: 'compareWithLocal', hash: missing }, fail);
+      await handleMessage({ type: 'checkout', hash: 'not-a-hash' }, fail);
+      await handleMessage({ type: 'copyRevision', hashes: [missing] }, fail, async () => {
+        throw new Error('clipboard unavailable');
+      });
+      assert.strictEqual(shown.length, 4);
+      assert.ok(shown.every((t) => typeof t === 'string' && t.startsWith('Stagehand: ')), String(shown));
+      assert.strictEqual(shown[3], 'Stagehand: clipboard unavailable');
+    } finally {
+      (vscode.window as { showErrorMessage: unknown }).showErrorMessage = original;
+    }
+  });
+
+  test('commitDetails, branchesContaining and changedFiles with a bad hash reply with an error for the details pane', async () => {
+    const missing = 'f'.repeat(40);
+    const replies: ToWebview[] = [];
+    await handleMessage({ type: 'commitDetails', hash: missing }, (r) => replies.push(r));
+    await handleMessage({ type: 'branchesContaining', hash: missing }, (r) => replies.push(r));
+    await handleMessage({ type: 'changedFiles', hash: missing }, (r) => replies.push(r));
+    // git's text varies by version; only its presence is checked.
+    const errors = replies.map((r) => ('error' in r ? r.error : undefined));
+    assert.ok(errors.every(Boolean), String(errors));
+    assert.deepStrictEqual(replies.map((r) => ({ ...r, error: undefined })), [
+      { type: 'details', hash: missing, error: undefined },
+      { type: 'branches', hash: missing, branches: [], error: undefined },
+      { type: 'changedFiles', hash: missing, files: [], error: undefined },
+    ]);
   });
 
   test('stagehand.copyRevision puts the hashes, space-joined, on the clipboard and says Copied in the status bar', async () => {
@@ -359,7 +414,7 @@ suite('webview message handling', () => {
 
   test('a copyRevision message runs stagehand.copyRevision with the hashes', async () => {
     await vscode.env.clipboard.writeText('');
-    await handleMessage({ type: 'copyRevision', hash: ['c'.repeat(40), 'd'.repeat(40)] }, () => assert.fail('no reply'));
+    await handleMessage({ type: 'copyRevision', hashes: ['c'.repeat(40), 'd'.repeat(40)] }, () => assert.fail('no reply'));
     assert.strictEqual(await vscode.env.clipboard.readText(), `${'c'.repeat(40)} ${'d'.repeat(40)}`);
   });
 
@@ -573,11 +628,11 @@ suite('checkout', () => {
     const [init, modify] = [await commitNamed('init'), await commitNamed('modify')];
     // Both commits share a timestamp, so match by hash rather than list order.
     const refs = async () => Object.fromEntries((await vscode.commands.executeCommand<Commit[]>('stagehand.history.loadCommits', {})).map((c) => [c.hash, c.refs]));
-    const replies: unknown[] = [];
+    const replies: ToWebview[] = [];
     await handleMessage({ type: 'checkout', hash: init.hash }, (r) => replies.push(r));
     assert.deepStrictEqual(replies, [{ type: 'refresh' }]);
     assert.deepStrictEqual(await refs(), { [init.hash]: ['HEAD'], [modify.hash]: ['refs/heads/integration-branch'] });
-    const again: unknown[] = [];
+    const again: ToWebview[] = [];
     await handleMessage({ type: 'checkout', hash: modify.hash }, (r) => again.push(r));
     assert.deepStrictEqual(again, [{ type: 'refresh' }]);
     assert.deepStrictEqual(await refs(), { [init.hash]: [], [modify.hash]: ['HEAD -> refs/heads/integration-branch'] });
@@ -623,13 +678,13 @@ suite('refresh when the repository changes', function () {
   });
 
   test('the history view posts refresh to its webview when the repo changes, and its loadCommits replies carry the new commit', async () => {
-    const posted: { type: string; commits?: Commit[]; external?: boolean }[] = [];
-    let receive: (msg: unknown) => unknown = () => undefined;
+    const posted: ToWebview[] = [];
+    let receive: (msg: ToExtension) => unknown = () => undefined;
     const webview = {
       options: {}, html: '', cspSource: 'csp',
       asWebviewUri: (u: vscode.Uri) => u,
-      onDidReceiveMessage: (cb: (msg: unknown) => unknown) => { receive = cb; },
-      postMessage: (m: { type: string }) => { posted.push(m); return Promise.resolve(true); },
+      onDidReceiveMessage: (cb: (msg: ToExtension) => unknown) => { receive = cb; },
+      postMessage: (m: ToWebview) => { posted.push(m); return Promise.resolve(true); },
     };
     const view = { webview, onDidDispose: (cb: () => void) => disposables.push(new vscode.Disposable(cb)) };
     historyView(vscode.Uri.file(resolve('out/webview'))).resolveWebviewView(view as unknown as vscode.WebviewView, {} as vscode.WebviewViewResolveContext, new vscode.CancellationTokenSource().token);
@@ -640,9 +695,10 @@ suite('refresh when the repository changes', function () {
     // external: the webview keeps its notice through this refresh (a failed switch after New Branch).
     assert.deepStrictEqual(posted.find((m) => m.type === 'refresh'), { type: 'refresh', external: true });
     // The webview answers refresh with loadCommits; the reply starts with the new commit.
-    await receive({ type: 'loadCommits', skip: 0, limit: 1000 });
+    await receive({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 });
     await until('the commits reply', () => posted.some((m) => m.type === 'commits'));
-    assert.strictEqual(posted.find((m) => m.type === 'commits')!.commits![0]!.subject, 'view refresh commit');
+    const reply = posted.find((m) => m.type === 'commits');
+    assert.strictEqual(reply?.type === 'commits' && reply.commits[0]!.subject, 'view refresh commit');
   });
 });
 
@@ -669,12 +725,15 @@ suite('revert and cherry-pick', () => {
     }
     git('reset', '-q', '--hard', tip);
   });
-  const replies = async (msg: Parameters<typeof handleMessage>[0]) => {
-    const posted: { type: string; message?: string; stopped?: { op: string; at: string } }[] = [];
-    await handleMessage(msg, (r) => posted.push(r as { type: string }));
+  const replies = async (msg: ToExtension) => {
+    const posted: ToWebview[] = [];
+    await handleMessage(msg, (r) => posted.push(r));
     return posted;
   };
-  const stopped = async () => (await replies({ type: 'loadCommits', skip: 0, limit: 1000 }))[0]!.stopped;
+  const stopped = async () => {
+    const [reply] = await replies({ type: 'loadCommits', skip: 0, limit: 1000, seq: 1 });
+    return reply?.type === 'commits' ? reply.stopped : undefined;
+  };
   const stoppedAt = async () => (await stopped())?.at;
 
   test('stagehand.revert creates one revert commit per commit, newest first, with git\'s message', async () => {
@@ -693,21 +752,21 @@ suite('revert and cherry-pick', () => {
   test('the webview\'s revert message reloads on success; refusals post their reason and change nothing', async () => {
     const modify = await commitNamed('modify');
     const other = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', git('rev-parse', 'HEAD^{tree}'), '-p', 'HEAD', '-m', 'elsewhere');
-    assert.deepStrictEqual(await replies({ type: 'revert', hash: [other] }),
-      [{ type: 'sequencerError', message: `Can't revert: ${other.slice(0, 8)} isn't in the current branch` }]);
+    assert.deepStrictEqual(await replies({ type: 'revert', hashes: [other] }),
+      [{ type: 'refusal', message: `Can't revert: ${other.slice(0, 8)} isn't in the current branch` }]);
     writeFileSync(file(), 'dirty\n');
-    assert.deepStrictEqual(await replies({ type: 'revert', hash: [modify.hash] }), [{ type: 'sequencerError', message: REVERT_DIRTY }]);
+    assert.deepStrictEqual(await replies({ type: 'revert', hashes: [modify.hash] }), [{ type: 'refusal', message: REVERT_DIRTY }]);
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
     assert.strictEqual(readFileSync(file(), 'utf8'), 'dirty\n');
     git('checkout', '--', 'file.txt');
-    assert.deepStrictEqual(await replies({ type: 'revert', hash: [modify.hash] }), [{ type: 'refresh' }]);
+    assert.deepStrictEqual(await replies({ type: 'revert', hashes: [modify.hash] }), [{ type: 'refresh' }]);
     assert.strictEqual(git('log', '-1', '--format=%s'), 'Revert "modify"');
   });
 
   test('a conflict: the first-page reply names the stopping commit until Abort restores HEAD', async () => {
     const init = await commitNamed('init');
     assert.strictEqual(await stoppedAt(), undefined);
-    assert.deepStrictEqual(await replies({ type: 'revert', hash: [init.hash] }), [{ type: 'refresh' }]);
+    assert.deepStrictEqual(await replies({ type: 'revert', hashes: [init.hash] }), [{ type: 'refresh' }]);
     assert.deepStrictEqual(await stopped(), { op: 'revert', at: init.hash });
     assert.strictEqual(await stoppedAt(), init.hash); // read from disk each time (survives a reload)
     assert.deepStrictEqual(await replies({ type: 'sequencerAbort' }), [{ type: 'refresh' }]);
@@ -717,9 +776,9 @@ suite('revert and cherry-pick', () => {
 
   test('a conflict: Continue refuses while unresolved, then commits the revert; resolving in a terminal clears the state', async () => {
     const init = await commitNamed('init');
-    await replies({ type: 'revert', hash: [init.hash] });
+    await replies({ type: 'revert', hashes: [init.hash] });
     const refused = await replies({ type: 'sequencerContinue' });
-    assert.strictEqual(refused[0]!.type, 'sequencerError');
+    assert.strictEqual(refused[0]!.type, 'refusal');
     assert.strictEqual(await stoppedAt(), init.hash);
     git('rm', '-q', 'file.txt');
     assert.deepStrictEqual(await replies({ type: 'sequencerContinue' }), [{ type: 'refresh' }]); // GIT_EDITOR=true: no editor waits
@@ -727,7 +786,7 @@ suite('revert and cherry-pick', () => {
     assert.strictEqual(await stoppedAt(), undefined);
     // Resolved elsewhere: a terminal abort clears it on the next first page.
     git('reset', '-q', '--hard', tip);
-    await replies({ type: 'revert', hash: [init.hash] });
+    await replies({ type: 'revert', hashes: [init.hash] });
     assert.strictEqual(await stoppedAt(), init.hash);
     git('revert', '--abort');
     assert.strictEqual(await stoppedAt(), undefined);
@@ -755,14 +814,14 @@ suite('revert and cherry-pick', () => {
 
   test('the webview\'s cherryPick message reloads on success; refusals post their reason and change nothing', async () => {
     const [p1] = offBranch(['pick1.txt', '1\n']);
-    assert.deepStrictEqual(await replies({ type: 'cherryPick', hash: [tip] }),
-      [{ type: 'sequencerError', message: `Can't cherry-pick: ${tip.slice(0, 8)} is already in the current branch` }]);
+    assert.deepStrictEqual(await replies({ type: 'cherryPick', hashes: [tip] }),
+      [{ type: 'refusal', message: `Can't cherry-pick: ${tip.slice(0, 8)} is already in the current branch` }]);
     writeFileSync(file(), 'dirty\n');
-    assert.deepStrictEqual(await replies({ type: 'cherryPick', hash: [p1!] }), [{ type: 'sequencerError', message: CHERRY_PICK_DIRTY }]);
+    assert.deepStrictEqual(await replies({ type: 'cherryPick', hashes: [p1!] }), [{ type: 'refusal', message: CHERRY_PICK_DIRTY }]);
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
     assert.strictEqual(readFileSync(file(), 'utf8'), 'dirty\n');
     git('checkout', '--', 'file.txt');
-    assert.deepStrictEqual(await replies({ type: 'cherryPick', hash: [p1!] }), [{ type: 'refresh' }]);
+    assert.deepStrictEqual(await replies({ type: 'cherryPick', hashes: [p1!] }), [{ type: 'refresh' }]);
     assert.strictEqual(git('log', '-1', '--format=%s'), 'pick 1');
   });
 
@@ -771,14 +830,14 @@ suite('revert and cherry-pick', () => {
     writeFileSync(file(), 'ours\n');
     git('commit', '-q', '-am', 'ours');
     const ours = git('rev-parse', 'HEAD');
-    assert.deepStrictEqual(await replies({ type: 'cherryPick', hash: [p1!] }), [{ type: 'refresh' }]);
+    assert.deepStrictEqual(await replies({ type: 'cherryPick', hashes: [p1!] }), [{ type: 'refresh' }]);
     assert.deepStrictEqual(await stopped(), { op: 'cherry-pick', at: p1 });
     assert.deepStrictEqual(await replies({ type: 'sequencerAbort' }), [{ type: 'refresh' }]);
     assert.strictEqual(await stopped(), undefined);
     assert.strictEqual(git('rev-parse', 'HEAD'), ours);
 
-    await replies({ type: 'cherryPick', hash: [p1!] });
-    assert.strictEqual((await replies({ type: 'sequencerContinue' }))[0]!.type, 'sequencerError'); // unresolved
+    await replies({ type: 'cherryPick', hashes: [p1!] });
+    assert.strictEqual((await replies({ type: 'sequencerContinue' }))[0]!.type, 'refusal'); // unresolved
     writeFileSync(file(), 'resolved\n');
     git('add', 'file.txt');
     assert.deepStrictEqual(await replies({ type: 'sequencerContinue' }), [{ type: 'refresh' }]);
@@ -831,15 +890,15 @@ suite('edit commit message', () => {
   });
 
   test('the webview\'s editMessage message answers edited with the new hash; a refusal posts its reason', async () => {
-    const posted: unknown[] = [];
+    const posted: ToWebview[] = [];
     await handleMessage({ type: 'editMessage', hash: tip, message: 'reworded tip' }, (r) => posted.push(r));
-    const refused: unknown[] = [];
+    const refused: ToWebview[] = [];
     const fresh = git('rev-parse', 'HEAD');
     assert.notStrictEqual(fresh, tip);
     assert.deepStrictEqual(posted, [{ type: 'edited', hash: tip, newHash: fresh }]);
     assert.strictEqual(git('log', '-1', '--format=%s'), 'reworded tip');
     await handleMessage({ type: 'editMessage', hash: tip, message: 'again' }, (r) => refused.push(r));
-    assert.deepStrictEqual(refused, [{ type: 'sequencerError', message: `Can't edit: ${tip.slice(0, 8)} isn't in the current branch` }]);
+    assert.deepStrictEqual(refused, [{ type: 'refusal', message: `Can't edit: ${tip.slice(0, 8)} isn't in the current branch` }]);
     assert.strictEqual(git('rev-parse', 'HEAD'), fresh);
   });
 
@@ -880,7 +939,7 @@ suite('new branch and tag', () => {
   const answering = (name: string | undefined) => (command: string, ...args: unknown[]) =>
     command === 'stagehand.history.askRefName' ? Promise.resolve(name) : vscode.commands.executeCommand(command, ...args);
   const replies = async (msg: Parameters<typeof handleMessage>[0], name: string | undefined) => {
-    const posted: unknown[] = [];
+    const posted: ToWebview[] = [];
     await handleMessage(msg, (r) => posted.push(r), answering(name));
     return posted;
   };
@@ -912,14 +971,14 @@ suite('new branch and tag', () => {
     writeFileSync(file(), 'dirty\n');
     const [reply, ...rest] = await replies({ type: 'newBranch', hash: init.hash }, 'it-blocked') as { type: string; message: string }[];
     assert.deepStrictEqual(rest, []);
-    assert.strictEqual(reply!.type, 'sequencerError');
+    assert.strictEqual(reply!.type, 'refusal');
     assert.match(reply!.message, /file\.txt/);
     assert.strictEqual(git('rev-parse', 'refs/heads/it-blocked'), init.hash);
     assert.strictEqual(git('symbolic-ref', '--short', 'HEAD'), 'integration-branch');
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
     assert.strictEqual(readFileSync(file(), 'utf8'), 'dirty\n');
     assert.deepStrictEqual(await replies({ type: 'newBranch', hash: init.hash }, 'it-blocked'),
-      [{ type: 'sequencerError', message: "A branch named 'it-blocked' already exists" }]);
+      [{ type: 'refusal', message: "A branch named 'it-blocked' already exists" }]);
   });
 
   test('the name input box validates as you type', async () => {
@@ -946,7 +1005,7 @@ suite('reset current branch', () => {
   setup(() => { tip = git('rev-parse', 'HEAD'); });
   teardown(() => git('reset', '-q', '--hard', tip)); // test cleanup only; the extension never hard-resets
   const replies = async (msg: Parameters<typeof handleMessage>[0], mode: string | undefined) => {
-    const posted: unknown[] = [];
+    const posted: ToWebview[] = [];
     await handleMessage(msg, (r) => posted.push(r), (command: string, ...args: unknown[]) =>
       command === 'stagehand.history.askResetMode' ? Promise.resolve(mode) : vscode.commands.executeCommand(command, ...args));
     return posted;
@@ -975,7 +1034,7 @@ suite('reset current branch', () => {
     writeFileSync(file(), 'dirty\n');
     const [reply, ...rest] = await replies({ type: 'reset', hash: init.hash }, 'keep') as { type: string; message: string }[];
     assert.deepStrictEqual(rest, []);
-    assert.strictEqual(reply!.type, 'sequencerError');
+    assert.strictEqual(reply!.type, 'refusal');
     assert.match(reply!.message, /file\.txt/);
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
     assert.strictEqual(readFileSync(file(), 'utf8'), 'dirty\n');
@@ -1028,11 +1087,11 @@ suite('undo commit', () => {
 
   test('the undoCommit message undoes and posts refresh; a stale hash posts the refusal and changes nothing', async () => {
     const parent = git('rev-parse', 'HEAD~1');
-    const posted: unknown[] = [];
+    const posted: ToWebview[] = [];
     await handleMessage({ type: 'undoCommit', hash: parent }, (r) => posted.push(r));
-    assert.deepStrictEqual(posted, [{ type: 'sequencerError', message: `Can't undo: ${parent.slice(0, 8)} is no longer HEAD` }]);
+    assert.deepStrictEqual(posted, [{ type: 'refusal', message: `Can't undo: ${parent.slice(0, 8)} is no longer HEAD` }]);
     assert.strictEqual(git('rev-parse', 'HEAD'), tip);
-    const undone: unknown[] = [];
+    const undone: ToWebview[] = [];
     await handleMessage({ type: 'undoCommit', hash: tip }, (r) => undone.push(r));
     assert.deepStrictEqual(undone, [{ type: 'refresh' }]);
     assert.strictEqual(git('rev-parse', 'HEAD'), parent);

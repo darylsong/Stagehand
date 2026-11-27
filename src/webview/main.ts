@@ -1,26 +1,15 @@
-import type { ChangedFile, Commit, CommitDetails, ErrorKind, LogFilter } from '../core/git';
+import type { ChangedFile, Commit, CommitDetails, LogFilter, SequencerState } from '../core/git';
+import type { ToExtension, ToWebview } from '../core/protocol';
 import { fileTree, type TreeNode } from '../core/fileTree';
 import { graph, type GraphRow, type Lanes } from '../core/graph';
-
-export type Message =
-  | { type: 'commits'; skip: number; limit?: number; seq?: number; commits: Commit[]; stopped?: { op: 'revert' | 'cherry-pick'; at: string } }
-  | { type: 'sequencerError'; message: string }
-  | { type: 'refresh'; external?: boolean } // external: from the ref watcher; the reply keeps the notice
-  | { type: 'edited'; hash: string; newHash: string }
-  | { type: 'details'; details: CommitDetails }
-  | { type: 'branches'; hash: string; branches: string[] }
-  | { type: 'changedFiles'; hash: string | string[]; files: ChangedFile[]; gap?: number; error?: string }
-  | { type: 'refs'; refs: string[] } // full ref names: HEAD, local, then remote branches
-  | { type: 'authors'; me?: string; authors: string[] } // git config user.name, and every author name, sorted
-  | { type: 'error'; kind: ErrorKind; message: string };
 
 /** Splitter positions in px and the filter, kept in the webview state (VS Code restores it when the view reloads). */
 type Column = 'graph' | 'author' | 'date' | 'hash';
 interface Layout { paneWidth?: number; filesHeight?: number; columns?: Partial<Record<Exclude<Column, 'graph'>, number>>; hidden?: Column[]; filter?: LogFilter }
-declare function acquireVsCodeApi(): { postMessage(msg: unknown): void; getState?(): Layout | undefined; setState?(s: Layout): void };
+declare function acquireVsCodeApi(): { postMessage(msg: ToExtension): void; getState?(): Layout | undefined; setState?(s: Layout): void };
 // Standalone (browser/Playwright) there is no VS Code API; tests post messages directly.
 const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : undefined;
-const post = (msg: unknown) => vscode?.postMessage(msg);
+const post = (msg: ToExtension) => vscode?.postMessage(msg);
 const layout: Layout = vscode?.getState?.() ?? {};
 const save = () => vscode?.setState?.(layout);
 const filtered = () => Object.values(layout.filter ?? {}).some((v) => v?.length);
@@ -123,13 +112,13 @@ let selected = new Set<number>(); // indices into commits
 let anchor = -1; // where a Shift range starts
 let lead = -1; // the row Up/Down move from
 let filesKey = ''; // the changedFiles request whose reply we're waiting for
-let branches: { hash: string; names: string[] } | undefined; // the latest branchesContaining reply for the selected commit
+let branches: { hash: string; names: string[]; error?: string } | undefined; // the latest branchesContaining reply for the selected commit
 let showBranches = false; // the "In N branches" list is expanded
 let loading = true; // the first page is requested on load
 let done = false; // a short page came back: no more commits
-let stopped: { op: 'revert' | 'cherry-pick'; at: string } | undefined; // a stopped revert/cherry-pick (from the last first-page reply)
-let sequencerError: string | undefined; // why the last revert/cherry-pick/continue/abort/edit/new branch was refused
-let keepNotice = false; // the next first page answers a watcher refresh: keep sequencerError
+let stopped: SequencerState | undefined; // a stopped revert/cherry-pick (from the last first-page reply)
+let refusal: string | undefined; // why the last revert/cherry-pick/continue/abort/edit/new branch/tag/reset/undo was refused
+let keepNotice = false; // the next first page answers a watcher refresh: keep refusal
 let details: CommitDetails | undefined; // the details last shown in the pane
 let editing: string | undefined; // the commit whose message dialog waits for its details
 let renamed: { from: string; to: string } | undefined; // an edited commit's new hash, for the next first page to select
@@ -479,14 +468,15 @@ function showSelection(): void {
   const hashes = [...selected].sort((a, b) => a - b).map((k) => commits[k]!.hash);
   filesKey = JSON.stringify(hashes.length === 1 ? hashes[0] : hashes);
   if (hashes.length === 1) {
-    post({ type: 'commitDetails', hash: hashes[0] });
-    post({ type: 'changedFiles', hash: hashes[0] });
-    post({ type: 'branchesContaining', hash: hashes[0] });
+    const hash = hashes[0]!;
+    post({ type: 'commitDetails', hash });
+    post({ type: 'changedFiles', hash });
+    post({ type: 'branchesContaining', hash });
     return;
   }
   info.replaceChildren(...(hashes.length ? [cell('selection-count', `${hashes.length} commits selected`)] : []));
   files.replaceChildren();
-  if (hashes.length) post({ type: 'changedFiles', hash: hashes });
+  if (hashes.length) post({ type: 'changedFiles', hashes });
 }
 
 /** The row context menu, in Rider's order: Copy, Cherry-Pick (no merges) │ Checkout, Compare with Local (one commit only) │ Reset Current Branch to Here… (one commit), Revert (no merges), Undo Commit… (HEAD only, not a merge or the root) │ Edit Commit Message… (one commit in HEAD) │ New Branch…, New Tag… │ Go to Child / Parent Commit. Inapplicable items are disabled. */
@@ -498,7 +488,7 @@ function showMenu(list: HTMLElement, x: number, y: number): void {
   menu.setAttribute('role', 'menu');
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
-  const item = (text: string, msg: unknown, disabled = false) => { // msg: posted, or a function to call
+  const item = (text: string, msg: ToExtension | (() => void), disabled = false) => { // msg: posted, or a function to call
     const el = document.createElement('button');
     el.className = 'menu-item';
     el.setAttribute('role', 'menuitem');
@@ -517,12 +507,12 @@ function showMenu(list: HTMLElement, x: number, y: number): void {
   const hasMerge = picked.some((c) => c.parents.length > 1);
   const hashes = picked.map((c) => c.hash);
   menu.append(item('Copy Revision Number', copyMessage()),
-    item(picked.length === 1 ? 'Cherry-Pick' : `Cherry-Pick ${picked.length} Commits`, { type: 'cherryPick', hash: hashes }, hasMerge), separator(),
+    item(picked.length === 1 ? 'Cherry-Pick' : `Cherry-Pick ${picked.length} Commits`, { type: 'cherryPick', hashes }, hasMerge), separator(),
     item('Checkout', { type: 'checkout', hash: picked[0]!.hash }, picked.length !== 1),
     item('Compare with Local', { type: 'compareWithLocal', hash: picked[0]!.hash }, picked.length !== 1), separator());
   menu.append(item('Reset Current Branch to Here…', { type: 'reset', hash: picked[0]!.hash }, picked.length !== 1),
     item(picked.length === 1 ? 'Revert Commit' : `Revert ${picked.length} Commits`,
-    { type: 'revert', hash: hashes }, hasMerge),
+    { type: 'revert', hashes }, hasMerge),
     item('Undo Commit…', { type: 'undoCommit', hash: picked[0]!.hash }, !(picked.length === 1 && isHead(picked[0]!) && picked[0]!.parents.length === 1)), separator(),
     item('Edit Commit Message…', editMessage, !canEdit()), separator(),
     item('New Branch…', { type: 'newBranch', hash: picked[0]!.hash }, picked.length !== 1),
@@ -533,7 +523,7 @@ function showMenu(list: HTMLElement, x: number, y: number): void {
   menu.querySelector<HTMLElement>('.menu-item:not(:disabled)')?.focus();
 }
 /** Copy the selected hashes, list order (newest first). */
-const copyMessage = () => ({ type: 'copyRevision', hash: [...selected].sort((a, b) => a - b).map((i) => commits[i]!.hash) });
+const copyMessage = (): ToExtension => ({ type: 'copyRevision', hashes: [...selected].sort((a, b) => a - b).map((i) => commits[i]!.hash) });
 const hideMenu = () => document.querySelector('.menu')?.remove();
 
 const selectedHash = () => (selected.size === 1 ? commits[[...selected][0]!]?.hash : undefined);
@@ -594,7 +584,7 @@ function fileRow(f: ChangedFile, name: string, hash: string | string[], depth: n
     return row;
   }
   // Combined lists: the file carries base/target and the extension diffs those; hash is then just the newest commit.
-  const open = (preview: boolean) => post({ type: 'openDiff', hash: typeof hash === 'string' ? hash : hash[0], file: f, preview });
+  const open = (preview: boolean) => post({ type: 'openDiff', hash: typeof hash === 'string' ? hash : hash[0]!, file: f, preview });
   row.addEventListener('click', () => open(true));
   row.addEventListener('dblclick', () => open(false));
   row.addEventListener('keydown', (e) => {
@@ -607,6 +597,10 @@ function fileRow(f: ChangedFile, name: string, hash: string | string[], depth: n
 function renderBranches(el: HTMLElement, hash: string): void {
   if (branches?.hash !== hash) {
     el.replaceChildren();
+    return;
+  }
+  if (branches.error) {
+    el.replaceChildren(cell('banner banner-error pane-error', branches.error));
     return;
   }
   const n = branches.names.length;
@@ -658,7 +652,7 @@ function renderDetails(pane: HTMLElement, d: CommitDetails): void {
   );
 }
 
-export function render(root: HTMLElement, msg: Message): void {
+export function render(root: HTMLElement, msg: ToWebview): void {
   if (msg.type === 'error') {
     // The text comes from src/core: a plain state message, or git's error text for kind 'git'.
     root.replaceChildren(cell(`message state-${msg.kind}`, msg.message));
@@ -672,7 +666,13 @@ export function render(root: HTMLElement, msg: Message): void {
   if (msg.type === 'details') {
     const pane = root.querySelector<HTMLElement>('.info');
     // Ignore late replies for a commit that is no longer selected.
-    if (!pane || msg.details.hash !== selectedHash()) return;
+    if (!pane || ('details' in msg ? msg.details.hash : msg.hash) !== selectedHash()) return;
+    if (!('details' in msg)) {
+      // The list stays; only the pane says what went wrong.
+      details = undefined;
+      pane.replaceChildren(cell('banner banner-error pane-error', msg.error));
+      return;
+    }
     details = msg.details;
     renderDetails(pane, msg.details);
     if (editing === msg.details.hash) showEditor(msg.details);
@@ -681,13 +681,13 @@ export function render(root: HTMLElement, msg: Message): void {
   if (msg.type === 'branches') {
     // Ignore late replies for a commit that is no longer selected.
     if (msg.hash !== selectedHash()) return;
-    branches = { hash: msg.hash, names: msg.branches };
+    branches = { hash: msg.hash, names: msg.branches, error: msg.error };
     const el = root.querySelector<HTMLElement>('.in-branches');
     if (el) renderBranches(el, msg.hash);
     return;
   }
-  if (msg.type === 'sequencerError') {
-    sequencerError = msg.message;
+  if (msg.type === 'refusal') {
+    refusal = msg.message;
     renderNotice(root);
     return;
   }
@@ -756,7 +756,7 @@ export function render(root: HTMLElement, msg: Message): void {
   anchor = index.get(anchorHash) ?? -1;
   lead = index.get(leadHash) ?? -1;
   stopped = msg.stopped;
-  if (!keepNotice) sequencerError = undefined;
+  if (!keepNotice) refusal = undefined;
   keepNotice = false;
   const list = existing ?? build(root);
   // Every list-level change for a filter lands here, with the rows, so a filter change repaints once.
@@ -773,7 +773,7 @@ export function render(root: HTMLElement, msg: Message): void {
 function renderNotice(root: HTMLElement): void {
   const el = root.querySelector<HTMLElement>('.notice');
   if (!el) return;
-  el.replaceChildren(...(sequencerError ? [cell('banner banner-error sequencer-error', sequencerError)] : []));
+  el.replaceChildren(...(refusal ? [cell('banner banner-error refusal', refusal)] : []));
   if (!stopped) return;
   const op = stopped.op === 'revert' ? 'Revert' : 'Cherry-pick';
   const banner = cell('banner sequencer-banner', `${op} stopped at ${stopped.at.slice(0, 8)}: resolve the conflicts, then Continue or Abort`);
@@ -944,7 +944,7 @@ function splitter(orientation: 'vertical' | 'horizontal', move: (e: PointerEvent
 
 const app = document.getElementById('app');
 if (app) {
-  window.addEventListener('message', (e: MessageEvent<Message>) => render(app, e.data));
+  window.addEventListener('message', (e: MessageEvent<ToWebview>) => render(app, e.data));
   window.addEventListener('mousedown', (e) => {
     if (!(e.target as HTMLElement).closest('.menu')) hideMenu();
     const open = (e.target as HTMLElement).closest('.dropdown');

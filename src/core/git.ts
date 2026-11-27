@@ -59,10 +59,15 @@ const STATE_TEXT: Record<Exclude<ErrorKind, 'git'>, string> = {
 };
 export const gitError = (kind: Exclude<ErrorKind, 'git'>) => new GitError(kind, STATE_TEXT[kind]);
 
+/** A failure's text: git's stderr if it has one, else the Error's message, else the value itself. */
+export const errText = (err: unknown): string => {
+  const e = err as { stderr?: string; message?: string } | null | undefined;
+  return e?.stderr?.trim() || e?.message || String(err);
+};
+
 /** Turns a failed git call in `cwd` into a GitError, asking git (by exit code, not message text) why it failed. */
 async function classify(cwd: string, err: unknown): Promise<GitError> {
-  const e = err as { code?: unknown; stderr?: string; message?: string };
-  if (e.code === 'ENOENT') return gitError('git-not-found');
+  if ((err as { code?: unknown }).code === 'ENOENT') return gitError('git-not-found');
   try {
     await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD']);
   } catch (probe) {
@@ -71,7 +76,7 @@ async function classify(cwd: string, err: unknown): Promise<GitError> {
     if (code === 128) return gitError('not-repo');
     if (code === 1) return gitError('no-commits');
   }
-  return new GitError('git', e.stderr?.trim() || e.message || String(err));
+  return new GitError('git', errText(err));
 }
 
 /** Filters for the commit list; empty or missing fields mean "no filter". */
@@ -397,8 +402,7 @@ export async function checkout(cwd: string, target: { branch: string } | { detac
     if ('branch' in target) await git(cwd, ['checkout', '-q', target.branch, '--'], { LC_ALL: 'C' });
     else await git(cwd, ['checkout', '-q', '--detach', hex(target.detach), '--'], { LC_ALL: 'C' });
   } catch (err) {
-    const e = err as { stderr?: string; message?: string };
-    const text = e.stderr?.trim() || e.message || String(err);
+    const text = errText(err);
     throw new CheckoutRefused(text, /would be overwritten by checkout/.test(text));
   }
 }
@@ -432,10 +436,6 @@ export async function smartCheckout(cwd: string, target: { branch: string } | { 
   }
 }
 
-const errText = (err: unknown) => {
-  const e = err as { stderr?: string; message?: string };
-  return e.stderr?.trim() || e.message || String(err);
-};
 
 export const REVERT_DIRTY = 'Commit or stash your changes before reverting';
 export const CHERRY_PICK_DIRTY = 'Commit or stash your changes before cherry-picking';
