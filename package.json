@@ -158,7 +158,7 @@
   },
   "scripts": {
     "compile": "tsc -p . && npm run build:webview",
-    "build:webview": "esbuild src/webview/main.ts --bundle --format=iife --outdir=out/webview && cp src/webview/index.html node_modules/@vscode/codicons/dist/codicon.css node_modules/@vscode/codicons/dist/codicon.ttf out/webview/ && mkdir -p out/webview/material-icons && cp -R node_modules/material-icon-theme/icons/. out/webview/material-icons/",
+    "build:webview": "esbuild src/webview/main.ts --bundle --format=iife --outdir=out/webview && cp src/webview/index.html out/webview/ && mkdir -p out/webview/material-icons && cp -R node_modules/material-icon-theme/icons/. out/webview/material-icons/",
     "lint": "eslint src",
     "typecheck": "tsc -p . --noEmit && tsc -p src/webview --noEmit",
     "test:unit": "vitest run --dir src",
@@ -171,7 +171,6 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^26.6.11",
     "@types/vscode": "~1.90.0",
-    "@vscode/codicons": "^0.0.46-24",
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.1.0",
     "esbuild": "^0.28.2",
