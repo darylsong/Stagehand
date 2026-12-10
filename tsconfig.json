@@ -10,9 +10,9 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "sourceMap": true,
-    "rootDir": "src",
+    "rootDir": ".",
     "outDir": "out"
   },
-  "include": ["src"],
-  "exclude": ["src/webview"]
+  "include": ["src", "test"],
+  "exclude": ["src/webview", "test/webview"]
 }

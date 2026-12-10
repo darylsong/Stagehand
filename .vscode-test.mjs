@@ -17,7 +17,7 @@ writeFileSync(join(repo, 'file.txt'), 'new\n');
 commit('modify', '-a');
 
 export default defineConfig({
-  files: 'out/test/**/*.test.js',
+  files: 'out/test/extension/**/*.test.js',
   workspaceFolder: repo,
   launchArgs: ['--disable-extensions'],
 });
