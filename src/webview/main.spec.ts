@@ -274,8 +274,8 @@ test.describe('details pane, en-US, UTC', () => {
   });
 });
 
-test('the selected commit lists its changed files with type icons, status colours, rename arrow and binary flag', async ({ page: p }) => {
-  await p.setViewportSize({ width: 900, height: 300 });
+test('the selected commit lists its changed files with Material icons, status colours, rename arrow and binary flag', async ({ page: p }) => {
+  await p.setViewportSize({ width: 900, height: 400 }); // tall enough for every files row in the screenshot
   await fakeVsCode(p);
   await p.goto(page);
   await toWebview(p, snapshot(commits));
@@ -288,15 +288,20 @@ test('the selected commit lists its changed files with type icons, status colour
     { status: 'D', path: 'old/removed.txt', binary: false },
     { status: 'R', oldPath: 'src/before.ts', path: 'src/after.ts', binary: false },
     { status: 'A', path: 'assets/logo.png', binary: true },
+    { status: 'M', path: 'config.toml', binary: false },
   ];
   await toWebview(p, { type: 'changedFiles', hash: commits[2]!.hash, files });
   const rows = p.locator('.details .file');
-  await expect(rows).toHaveCount(5);
+  await expect(rows).toHaveCount(6);
   // Tree order: folders (assets, old, src) first, then root files.
-  await expect(rows.locator('.path')).toHaveText(['logo.png', 'removed.txt', 'added.ts', 'before.ts → after.ts', 'README.md']);
-  const icons = ['file-binary', 'file', 'file-code', 'file-code', 'markdown'];
-  for (const [i, icon] of icons.entries()) await expect(rows.nth(i).locator('.codicon')).toHaveClass(`icon codicon codicon-${icon}`);
-  await expect(p.locator('.details .folder .codicon')).toHaveClass(Array(3).fill('icon codicon codicon-folder-opened'));
+  await expect(rows.locator('.path')).toHaveText(['logo.png', 'removed.txt', 'added.ts', 'before.ts → after.ts', 'README.md', 'config.toml']);
+  // Material Icon Theme icons, specific to the file type and folder name.
+  const icons = ['image', 'document', 'typescript', 'typescript', 'readme', 'toml'];
+  const src = (l: typeof rows) => l.locator('img.icon').evaluateAll((els) => els.map((e) => (e as HTMLImageElement).src));
+  const named = (names: string[]) => names.map((n) => expect.stringMatching(new RegExp(`/material-icons/${n}\\.svg$`)));
+  expect(await src(rows)).toEqual(named(icons));
+  const folders = p.locator('.details .folder');
+  expect(await src(folders)).toEqual(named(['folder-resource-open', 'folder-open', 'folder-src-open']));
   // No status letter: no cell is a lone A/M/D/R.
   expect(await rows.locator('span').evaluateAll((els) => els.filter((e) => /^[AMDR]$/.test(e.textContent!.trim())).length)).toBe(0);
   // Names coloured by status (the standalone page uses the fallbacks); deleted ones struck through.
@@ -313,19 +318,28 @@ test('the selected commit lists its changed files with type icons, status colour
   }
   await expect(rows.nth(0).locator('.binary')).toHaveText('Binary file changed');
   await expect(p.locator('.details .binary')).toHaveCount(1);
-  // The codicon font loads from the relative codicon.css, and icons line up (16px wide).
-  await p.evaluate(() => document.fonts.ready);
-  expect(await p.evaluate(() => document.fonts.check('16px codicon'))).toBe(true);
-  expect(await p.evaluate(() => [...document.fonts].some((f) => f.family.replace(/"/g, '') === 'codicon' && f.status === 'loaded'))).toBe(true);
-  expect(await rows.locator('.codicon').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width))).toEqual([16, 16, 16, 16, 16]);
-  // Collapsing a folder swaps the open icon for a closed one, and back.
-  const src = p.locator('.details .folder', { hasText: 'src' });
-  await src.click();
-  await expect(src.locator('.codicon')).toHaveClass('icon codicon codicon-folder');
-  await src.click();
-  await expect(src.locator('.codicon')).toHaveClass('icon codicon codicon-folder-opened');
+  // Every icon loads from the relative material-icons/ folder, and icons line up (16px wide).
+  const icon = p.locator('.details .files img.icon');
+  await expect(icon).toHaveCount(9);
+  const loaded = () => expect.poll(() => icon.evaluateAll((els) => els.every((e) => (e as HTMLImageElement).complete && (e as HTMLImageElement).naturalWidth > 0))).toBe(true);
+  await loaded();
+  expect(await rows.locator('img.icon').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width))).toEqual([16, 16, 16, 16, 16, 16]);
+  // Collapsing a folder swaps the open icon for the closed one, and back.
+  const srcFolder = p.locator('.details .folder', { hasText: 'src' });
+  await srcFolder.click();
+  expect(await src(srcFolder)).toEqual(named(['folder-src']));
+  await srcFolder.click();
+  expect(await src(srcFolder)).toEqual(named(['folder-src-open']));
+  // A light theme (VS Code's body class) switches icons that have a light variant, without a reload.
+  await p.evaluate(() => document.body.classList.add('vscode-light'));
+  await expect.poll(() => src(rows)).toEqual(named(['image', 'document', 'typescript', 'typescript', 'readme', 'toml_light']));
+  await loaded();
+  await p.screenshot({ path: 'test-results/screenshots/017-material-icons-light.png' });
+  await p.evaluate(() => document.body.classList.remove('vscode-light'));
+  await expect.poll(() => src(rows)).toEqual(named(icons));
+  await loaded();
+  await p.screenshot({ path: 'test-results/screenshots/017-material-icons.png' });
   await p.screenshot({ path: 'test-results/screenshots/files.png' });
-  await p.screenshot({ path: 'test-results/screenshots/016-file-icons.png' });
 });
 
 test('click opens a preview diff, double click pins it, Enter opens the focused file, binary opens nothing', async ({ page: p }) => {
@@ -571,6 +585,9 @@ test('changed files show as a tree: folders expanded, chains merged, counts, col
   const folders = p.locator('.details .files .folder');
   await expect(folders.locator('.folder-name')).toHaveText(['assets/img', 'src', 'core', 'webview']);
   await expect(folders.locator('.count')).toHaveText(['1', '3', '2', '1']);
+  // A merged chain (assets/img) takes its last folder's icon.
+  expect(await folders.locator('img.icon').evaluateAll((els) => els.map((e) => (e as HTMLImageElement).src.split('/').at(-1))))
+    .toEqual(['folder-images-open.svg', 'folder-src-open.svg', 'folder-core-open.svg', 'folder-open.svg']);
   expect(await folders.evaluateAll((els) => els.map((e) => e.getAttribute('aria-expanded')))).toEqual(['true', 'true', 'true', 'true']);
   const visible = p.locator('.details .file:visible .path');
   await expect(visible).toHaveText(['logo.png', 'fileTree.ts', 'git.ts', 'old.ts → main.ts', 'README.md']);

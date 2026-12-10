@@ -106,18 +106,15 @@ export async function handleMessage(
   }
 }
 
-/** The view's HTML: index.html from `dir` with the script URI and a CSP filled in. */
-export function webviewHtml(dir: string, scriptUri: string, cspSource: string, codiconUri: string): string {
+/** The view's HTML: index.html from `dir` with a CSP and a `<base>` (the webview URI of `dir`) so its relative URLs resolve. */
+export function webviewHtml(dir: string, baseUri: string, cspSource: string): string {
   const file = join(dir, 'index.html');
   if (!existsSync(file)) {
     return `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none';">` +
       `<p>Stagehand: webview not built (${file} missing). Run <code>npm run compile</code>.</p>`;
   }
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${cspSource}; style-src ${cspSource} 'unsafe-inline'; font-src ${cspSource};">`;
-  return readFileSync(file, 'utf8')
-    .replace('<head>', `<head>\n  ${csp}`)
-    .replace('src="main.js"', `src="${scriptUri}"`)
-    .replace('href="codicon.css"', `href="${codiconUri}"`);
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${cspSource}; style-src 'unsafe-inline'; img-src ${cspSource};">`;
+  return readFileSync(file, 'utf8').replace('<head>', `<head>\n  ${csp}\n  <base href="${baseUri.replace(/\/?$/, '/')}">`);
 }
 
 /** Calls `onChange` (debounced) when the repo's HEAD, refs or packed-refs change. */
@@ -143,9 +140,7 @@ export function historyView(webviewDir: vscode.Uri): vscode.WebviewViewProvider 
     resolveWebviewView(view) {
       const { webview } = view;
       webview.options = { enableScripts: true, localResourceRoots: [webviewDir] };
-      const script = webview.asWebviewUri(vscode.Uri.joinPath(webviewDir, 'main.js'));
-      const codicon = webview.asWebviewUri(vscode.Uri.joinPath(webviewDir, 'codicon.css'));
-      webview.html = webviewHtml(webviewDir.fsPath, script.toString(), webview.cspSource, codicon.toString());
+      webview.html = webviewHtml(webviewDir.fsPath, webview.asWebviewUri(webviewDir).toString(), webview.cspSource);
       webview.onDidReceiveMessage((msg: ToExtension) => handleMessage(msg, (reply) => webview.postMessage(reply)));
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (folder) {

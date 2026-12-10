@@ -1,16 +1,26 @@
-// ponytail: a flat extension table. Upgrade to a bundled icon set if users ask for per-language icons.
-const icons: Record<string, string> = {};
-const add = (icon: string, exts: string) => exts.split(' ').forEach((e) => (icons[e] = icon));
-add('json', 'json');
-add('markdown', 'md markdown');
-add('file-media', 'png jpg jpeg gif svg webp ico bmp');
-add('file-zip', 'zip tar gz tgz 7z rar');
-add('file-pdf', 'pdf');
-add('file-code', 'ts tsx js jsx mjs cjs cs fs vb py go rs java kt c h cpp hpp rb php swift sh ps1 css scss less html xml yaml yml toml vue svelte sql');
+import manifest from 'material-icon-theme/dist/material-icons.json';
 
-/** The codicon name for a file: by its last extension (case-insensitive); `.gitignore` has none. */
-export function fileIcon(name: string, binary: boolean): string {
-  if (binary) return 'file-binary';
-  const dot = name.lastIndexOf('.');
-  return (dot > 0 && icons[name.slice(dot + 1).toLowerCase()]) || 'file';
+type Table = Record<string, string>;
+const light = manifest.light as unknown as Record<string, Table | undefined>;
+const lookup = (kind: string, key: string, isLight: boolean): string | undefined =>
+  (isLight ? light[kind]?.[key] : undefined) ?? (manifest as unknown as Record<string, Table>)[kind]![key];
+
+/** Material Icon Theme's icon for a file, resolved as VS Code does: file name, then the longest compound extension. */
+// ponytail: no languageIds fallback. Every common extension is already in fileExtensions; add it if a real file shows the generic icon.
+export function fileIcon(name: string, isLight: boolean): string {
+  const lower = name.toLowerCase();
+  const byName = lookup('fileNames', lower, isLight);
+  if (byName) return byName;
+  const parts = lower.replace(/^\./, '').split('.').slice(1); // a leading dot doesn't start an extension: '.gitignore' has none
+  for (let i = 0; i < parts.length; i++) {
+    const icon = lookup('fileExtensions', parts.slice(i).join('.'), isLight);
+    if (icon) return icon;
+  }
+  return manifest.file;
+}
+
+/** The icon for a folder row, by the last segment of a merged `a/b/c` name. */
+export function folderIcon(name: string, expanded: boolean, isLight: boolean): string {
+  const key = name.split('/').at(-1)!.toLowerCase();
+  return lookup(expanded ? 'folderNamesExpanded' : 'folderNames', key, isLight) ?? (expanded ? manifest.folderExpanded : manifest.folder);
 }

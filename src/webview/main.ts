@@ -2,7 +2,7 @@ import type { ChangedFile, CommitDetails, Ref } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 import { fileTree, type TreeNode } from '../core/fileTree';
 import type { GraphRow } from '../core/graph';
-import { fileIcon } from './fileIcon';
+import { fileIcon, folderIcon } from './fileIcon';
 import { atHead, createHistoryModel, type HistoryView, type Intent, type Layout, type Pane } from './historyModel';
 
 // main.ts only renders the model's view() and maps DOM events to its intents; the model holds all state.
@@ -375,6 +375,21 @@ function banner(gap = 0, error?: string): HTMLElement[] {
   return [];
 }
 
+/** VS Code puts these classes on body and changes them when the theme changes. */
+const isLight = () => document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light');
+function iconImg(name: string): HTMLImageElement {
+  const img = document.createElement('img');
+  img.className = 'icon';
+  img.alt = '';
+  img.src = `material-icons/${name}.svg`;
+  return img;
+}
+// A theme switch re-renders the files pane, so icons pick their light or dark variants.
+new MutationObserver(() => {
+  const files = document.querySelector<HTMLElement>('.files');
+  if (files) renderFiles(files, view().files);
+}).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
 function renderFiles(el: HTMLElement, f: HistoryView['files']): void {
   el.replaceChildren(...(f ? [...banner(f.gap, f.error), ...treeRows(fileTree(f.files), 0)] : []));
 }
@@ -391,12 +406,12 @@ function treeRows(nodes: TreeNode[], depth: number): HTMLElement[] {
     head.title = n.path;
     head.style.paddingLeft = `${depth * 16}px`;
     head.setAttribute('aria-expanded', 'true');
-    const icon = cell('icon codicon codicon-folder-opened', '');
+    const icon = iconImg(folderIcon(n.name, true, isLight()));
     head.append(cell('twisty', '▾'), icon, cell('folder-name', n.name), cell('count', String(n.count)));
     const toggle = () => {
       const open = !group.classList.toggle('collapsed');
       head.setAttribute('aria-expanded', String(open));
-      icon.className = `icon codicon codicon-folder${open ? '-opened' : ''}`;
+      icon.src = `material-icons/${folderIcon(n.name, open, isLight())}.svg`;
     };
     head.addEventListener('click', toggle);
     head.addEventListener('keydown', (e) => {
@@ -419,7 +434,7 @@ function fileRow(f: ChangedFile, name: string, depth: number): HTMLElement {
   row.title = `${statusWords[f.status] ?? f.status}: ${f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}`;
   row.setAttribute('aria-label', row.title);
   row.style.paddingLeft = `${depth * 16 + 14}px`; // + twisty width: icons and names line up with folders'
-  row.append(cell(`icon codicon codicon-${fileIcon(f.path.split('/').at(-1)!, f.binary)}`, ''), cell(`path status-${f.status}`, name));
+  row.append(iconImg(fileIcon(f.path.split('/').at(-1)!, isLight())), cell(`path status-${f.status}`, name));
   if (f.binary) {
     row.append(cell('binary', 'Binary file changed'));
     return row;
