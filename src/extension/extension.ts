@@ -107,16 +107,17 @@ export async function handleMessage(
 }
 
 /** The view's HTML: index.html from `dir` with the script URI and a CSP filled in. */
-export function webviewHtml(dir: string, scriptUri: string, cspSource: string): string {
+export function webviewHtml(dir: string, scriptUri: string, cspSource: string, codiconUri: string): string {
   const file = join(dir, 'index.html');
   if (!existsSync(file)) {
     return `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none';">` +
       `<p>Stagehand: webview not built (${file} missing). Run <code>npm run compile</code>.</p>`;
   }
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${cspSource}; style-src 'unsafe-inline';">`;
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${cspSource}; style-src ${cspSource} 'unsafe-inline'; font-src ${cspSource};">`;
   return readFileSync(file, 'utf8')
     .replace('<head>', `<head>\n  ${csp}`)
-    .replace('src="main.js"', `src="${scriptUri}"`);
+    .replace('src="main.js"', `src="${scriptUri}"`)
+    .replace('href="codicon.css"', `href="${codiconUri}"`);
 }
 
 /** Calls `onChange` (debounced) when the repo's HEAD, refs or packed-refs change. */
@@ -143,7 +144,8 @@ export function historyView(webviewDir: vscode.Uri): vscode.WebviewViewProvider 
       const { webview } = view;
       webview.options = { enableScripts: true, localResourceRoots: [webviewDir] };
       const script = webview.asWebviewUri(vscode.Uri.joinPath(webviewDir, 'main.js'));
-      webview.html = webviewHtml(webviewDir.fsPath, script.toString(), webview.cspSource);
+      const codicon = webview.asWebviewUri(vscode.Uri.joinPath(webviewDir, 'codicon.css'));
+      webview.html = webviewHtml(webviewDir.fsPath, script.toString(), webview.cspSource, codicon.toString());
       webview.onDidReceiveMessage((msg: ToExtension) => handleMessage(msg, (reply) => webview.postMessage(reply)));
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (folder) {

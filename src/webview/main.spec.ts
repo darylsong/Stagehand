@@ -274,7 +274,7 @@ test.describe('details pane, en-US, UTC', () => {
   });
 });
 
-test('the selected commit lists its changed files with status letters, rename arrow and binary flag', async ({ page: p }) => {
+test('the selected commit lists its changed files with type icons, status colours, rename arrow and binary flag', async ({ page: p }) => {
   await p.setViewportSize({ width: 900, height: 300 });
   await fakeVsCode(p);
   await p.goto(page);
@@ -293,12 +293,39 @@ test('the selected commit lists its changed files with status letters, rename ar
   const rows = p.locator('.details .file');
   await expect(rows).toHaveCount(5);
   // Tree order: folders (assets, old, src) first, then root files.
-  await expect(rows.locator('.status')).toHaveText(['A', 'D', 'A', 'R', 'M']);
   await expect(rows.locator('.path')).toHaveText(['logo.png', 'removed.txt', 'added.ts', 'before.ts → after.ts', 'README.md']);
-  await expect(rows.nth(3)).toHaveAttribute('title', 'src/before.ts → src/after.ts');
+  const icons = ['file-binary', 'file', 'file-code', 'file-code', 'markdown'];
+  for (const [i, icon] of icons.entries()) await expect(rows.nth(i).locator('.codicon')).toHaveClass(`icon codicon codicon-${icon}`);
+  await expect(p.locator('.details .folder .codicon')).toHaveClass(Array(3).fill('icon codicon codicon-folder-opened'));
+  // No status letter: no cell is a lone A/M/D/R.
+  expect(await rows.locator('span').evaluateAll((els) => els.filter((e) => /^[AMDR]$/.test(e.textContent!.trim())).length)).toBe(0);
+  // Names coloured by status (the standalone page uses the fallbacks); deleted ones struck through.
+  const style = (i: number) => rows.nth(i).locator('.path').evaluate((e) => ({ color: getComputedStyle(e).color, line: getComputedStyle(e).textDecorationLine }));
+  expect(await style(2)).toEqual({ color: 'rgb(88, 124, 12)', line: 'none' }); // #587c0c
+  expect(await style(1)).toEqual({ color: 'rgb(173, 7, 7)', line: 'line-through' }); // #ad0707
+  expect((await style(4)).color).toBe('rgb(137, 85, 3)'); // #895503
+  expect((await style(3)).color).toBe('rgb(0, 113, 0)'); // #007100
+  // Status in words, for hover and screen readers.
+  const titles = ['Added: assets/logo.png', 'Deleted: old/removed.txt', 'Added: src/added.ts', 'Renamed: src/before.ts → src/after.ts', 'Modified: README.md'];
+  for (const [i, t] of titles.entries()) {
+    await expect(rows.nth(i)).toHaveAttribute('title', t);
+    await expect(rows.nth(i)).toHaveAccessibleName(t);
+  }
   await expect(rows.nth(0).locator('.binary')).toHaveText('Binary file changed');
   await expect(p.locator('.details .binary')).toHaveCount(1);
+  // The codicon font loads from the relative codicon.css, and icons line up (16px wide).
+  await p.evaluate(() => document.fonts.ready);
+  expect(await p.evaluate(() => document.fonts.check('16px codicon'))).toBe(true);
+  expect(await p.evaluate(() => [...document.fonts].some((f) => f.family.replace(/"/g, '') === 'codicon' && f.status === 'loaded'))).toBe(true);
+  expect(await rows.locator('.codicon').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width))).toEqual([16, 16, 16, 16, 16]);
+  // Collapsing a folder swaps the open icon for a closed one, and back.
+  const src = p.locator('.details .folder', { hasText: 'src' });
+  await src.click();
+  await expect(src.locator('.codicon')).toHaveClass('icon codicon codicon-folder');
+  await src.click();
+  await expect(src.locator('.codicon')).toHaveClass('icon codicon codicon-folder-opened');
   await p.screenshot({ path: 'test-results/screenshots/files.png' });
+  await p.screenshot({ path: 'test-results/screenshots/016-file-icons.png' });
 });
 
 test('click opens a preview diff, double click pins it, Enter opens the focused file, binary opens nothing', async ({ page: p }) => {

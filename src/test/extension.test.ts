@@ -463,16 +463,18 @@ suite('webview HTML', () => {
   // Compiled tests live in out/test; the built webview is in out/webview.
   const built = resolve(__dirname, '..', 'webview');
 
-  test('has a CSP allowing only extension scripts and inline styles', () => {
-    const html = webviewHtml(built, 'https://x.test/main.js', 'https://x.test');
+  test('has a CSP allowing only extension scripts, styles and fonts, plus inline styles', () => {
+    const html = webviewHtml(built, 'https://x.test/main.js', 'https://x.test', 'https://x.test/codicon.css');
     const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(html)?.[1];
-    assert.strictEqual(csp, "default-src 'none'; script-src https://x.test; style-src 'unsafe-inline';");
+    assert.strictEqual(csp, "default-src 'none'; script-src https://x.test; style-src https://x.test 'unsafe-inline'; font-src https://x.test;");
     assert.match(html, /<script src="https:\/\/x\.test\/main\.js"><\/script>/);
+    assert.match(html, /<link rel="stylesheet" href="https:\/\/x\.test\/codicon\.css">/);
+    assert.doesNotMatch(html, /href="codicon\.css"/);
     assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)[^>]*>/, 'no inline scripts');
   });
 
   test('shows a message when index.html is missing', () => {
-    const html = webviewHtml(mkdtempSync(join(tmpdir(), 'stagehand-empty-')), 'main.js', 'x');
+    const html = webviewHtml(mkdtempSync(join(tmpdir(), 'stagehand-empty-')), 'main.js', 'x', 'codicon.css');
     assert.match(html, /webview not built/);
   });
 });
@@ -662,6 +664,9 @@ suite('refresh when the repository changes', function () {
     };
     const view = { webview, onDidDispose: (cb: () => void) => disposables.push(new vscode.Disposable(cb)) };
     historyView(vscode.Uri.file(resolve('out/webview'))).resolveWebviewView(view as unknown as vscode.WebviewView, {} as vscode.WebviewViewResolveContext, new vscode.CancellationTokenSource().token);
+    // The codicon stylesheet is served through the webview URI, like main.js.
+    assert.ok(webview.html.includes(`href="${vscode.Uri.joinPath(vscode.Uri.file(resolve('out/webview')), 'codicon.css').toString()}"`));
+    assert.ok(webview.html.includes('font-src csp;'));
     await new Promise((r) => setTimeout(r, 500));
     commitEmpty('view refresh commit');
     git('tag', 'watched-tag');

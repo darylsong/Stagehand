@@ -2,6 +2,7 @@ import type { ChangedFile, CommitDetails, Ref } from '../core/git';
 import type { ToExtension, ToWebview } from '../core/protocol';
 import { fileTree, type TreeNode } from '../core/fileTree';
 import type { GraphRow } from '../core/graph';
+import { fileIcon } from './fileIcon';
 import { atHead, createHistoryModel, type HistoryView, type Intent, type Layout, type Pane } from './historyModel';
 
 // main.ts only renders the model's view() and maps DOM events to its intents; the model holds all state.
@@ -390,8 +391,13 @@ function treeRows(nodes: TreeNode[], depth: number): HTMLElement[] {
     head.title = n.path;
     head.style.paddingLeft = `${depth * 16}px`;
     head.setAttribute('aria-expanded', 'true');
-    head.append(cell('twisty', '▾'), cell('folder-name', n.name), cell('count', String(n.count)));
-    const toggle = () => head.setAttribute('aria-expanded', String(!group.classList.toggle('collapsed')));
+    const icon = cell('icon codicon codicon-folder-opened', '');
+    head.append(cell('twisty', '▾'), icon, cell('folder-name', n.name), cell('count', String(n.count)));
+    const toggle = () => {
+      const open = !group.classList.toggle('collapsed');
+      head.setAttribute('aria-expanded', String(open));
+      icon.className = `icon codicon codicon-folder${open ? '-opened' : ''}`;
+    };
     head.addEventListener('click', toggle);
     head.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') toggle();
@@ -404,13 +410,16 @@ function treeRows(nodes: TreeNode[], depth: number): HTMLElement[] {
   });
 }
 
+const statusWords: Record<string, string> = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Type changed' };
+
 function fileRow(f: ChangedFile, name: string, depth: number): HTMLElement {
   const row = document.createElement('div');
   row.className = 'file';
   row.tabIndex = 0;
-  row.title = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
-  row.style.paddingLeft = `${depth * 16 + 14}px`; // + twisty width: names line up with folder names
-  row.append(cell(`status status-${f.status}`, f.status), cell('path', name));
+  row.title = `${statusWords[f.status] ?? f.status}: ${f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}`;
+  row.setAttribute('aria-label', row.title);
+  row.style.paddingLeft = `${depth * 16 + 14}px`; // + twisty width: icons and names line up with folders'
+  row.append(cell(`icon codicon codicon-${fileIcon(f.path.split('/').at(-1)!, f.binary)}`, ''), cell(`path status-${f.status}`, name));
   if (f.binary) {
     row.append(cell('binary', 'Binary file changed'));
     return row;
