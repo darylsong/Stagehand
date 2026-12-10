@@ -105,4 +105,4 @@ it('paging a result led by a hash match has no duplicates or gaps, whichever mat
   // A page cut short only at the end, so the caller can tell "end of list".
   expect(await hashes({ text: word }, { skip: 0, limit: 3 })).toHaveLength(3);
   expect(await hashes({ text: word }, { skip: 3, limit: 3 })).toHaveLength(2);
-});
+}, 30_000); // forge() brute-forces a 4-hex-digit hash prefix (~65k tries): too slow for the default 5s when files run in parallel
