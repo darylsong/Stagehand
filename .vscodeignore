@@ -1,0 +1,24 @@
+# Keep the package to the built extension: no sources, tests, loop files or private docs.
+.ralph/**
+.vscode/**
+.vscode-test/**
+.vscode-test.mjs
+docs/**
+issues/**
+ralph/**
+src/**
+test-results/**
+playwright-report/**
+out/test/**
+out/**/*.test.js
+out/**/*.test-helper.js
+out/core/testRepo.js
+out/**/*.map
+CLAUDE.md
+eslint.config.mjs
+playwright.config.ts
+tsconfig.json
+vitest.config.mts
+package-lock.json
+*.vsix
+.gitignore
